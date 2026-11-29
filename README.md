@@ -10,7 +10,9 @@
 
 1. Baixe o instalador para Windows x64. [Tekken5Recomp-Setup.exe](https://github.com/rogerddr3/tekken5-vulkan/releases/latest/download/Tekken5Recomp-Setup.exe)
 2. Execute o instalador e selecione sua ISO americana de Tekken 5 (SLUS-21059, v1.00) no launcher. Em **Início**, clique em **Preparar jogo**. O instalador inclui as ferramentas de compilação.
-3. Depois do preparo, clique em **Jogar**. **F1** abre o menu de controles durante o jogo.
+3. Depois do preparo, clique em **Jogar**. O botão **Xbox / Guide** do controle abre o menu extra durante o jogo.
+
+Na versão **0.2.1**, a aba **Gráficos** mostra a resolução de entrada e saída do FSR. Para suavizar as bordas das lutas em Full HD, selecione **AMD FSR 4.1**, **Native AA** e a saída **1920 × 1080**, inclusive em um monitor 4K.
 
 A versão **0.2.0** inclui **Devil Within** e os três títulos de **Arcade History**. Quem usa a 0.1.5 pode atualizar pelo menu de versões do launcher. O primeiro **Jogar** recompila os programas adicionais.
 

@@ -1,0 +1,4 @@
+AMD FidelityFX Super Resolution 3.1.4, FidelityFX SDK v1.1.4, MIT (LICENSE-AMD.txt).
+The SPIR-V shaders are the SDR, reversed-depth, low-resolution motion vector, FP32 permutations of the wgpu-ffx port by the wgpu-ffx developers (MIT).
+Source: https://github.com/cwfitzgerald/wgpu-ffx/tree/trunk/wgpu-ffx-shaders-spv/src/fsr3upscaler
+The two pyramid modules omit image/buffer Coherent decorations. The host caps the AMD SPD dispatch to six local mip levels, avoiding inter-workgroup image reads. The SDR pipeline uses fixed exposure.

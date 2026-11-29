@@ -1,0 +1,1202 @@
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -41,6 +41,10 @@
+ #include "hwcache.hpp"
+ #include "hwstat.hpp"
+ 
++#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
++#define TK5_TEMPORAL 1
++#include "fsr31.hpp"
++#endif
+ extern const char kGsShader[];
+ extern const char kBlitShader[];
+ 
+@@ -72,6 +76,16 @@
+ 
+ 
+ Mode g_mode = Mode::off;
++#if TK5_TEMPORAL
++temporal::Fsr g_temporal;
++bool g_temporal_supported=false;
++struct SceneDepth { unsigned bp{},psm{},bw{},count{}; };
++std::array<SceneDepth,512> g_scene_depth{};
++SceneDepth g_frame_depth{};
++unsigned g_depth_base{};
++bool g_scene_cut=true;
++unsigned g_previous_game_frame{};
++#endif
+ bool g_live = false;  // PS2_GPU_HW=1 (experimental, off by default; see the top of hwdraw.cpp): the plain shapes go through the card path
+ std::uint64_t g_dispatches[kPipelines] = {}, g_submits = 0;
+ std::uint64_t g_mip_setups = 0, g_mip_shapes = 0, g_filter_setups = 0, g_filter_shapes = 0;  // the mipmaps line of stats(): setups and shapes that read levels above 0 / only pick the filter per pixel
+@@ -2789,7 +2803,15 @@
+         const bool fsr = g_fsr.easu && g_fsr.rcas && width && height &&
+                          width >= g_last_width * g_scale && height >= g_last_height * g_scale &&
+                          prepare_fsr_target(width, height);
+-        if (fsr) {
++        bool temporalFrame=false;
++#if TK5_TEMPORAL
++        if(g_temporal.ready && g_frame_depth.count){
++            if(g_temporal.lastField==g_field && g_temporal.frames)temporalFrame=true; // paused overlay redraw
++            else temporalFrame=g_temporal.encode(enc,g_scratch,g_last_width*g_scale,g_last_height*g_scale,width,height,
++                field_base(g_field-1),g_depth_base,g_field,g_scene_cut);
++        }
++#endif
++        if (fsr && !temporalFrame) {
+             color.view = g_fsr.view;
+             auto upscale = wgpuCommandEncoderBeginRenderPass(enc, &rd);
+             wgpuRenderPassEncoderSetPipeline(upscale, g_fsr.easu);
+@@ -2801,8 +2823,16 @@
+         }
+         auto rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
+         wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
++#if TK5_TEMPORAL
++        if(temporalFrame){
++            wgpuRenderPassEncoderSetPipeline(rp,g_temporal.show);
++            wgpuRenderPassEncoderSetBindGroup(rp,0,g_temporal.showGroup,0,nullptr);
++        } else
++#endif
++        {
+         wgpuRenderPassEncoderSetPipeline(rp, fsr ? g_fsr.rcas : g_blit);
+         wgpuRenderPassEncoderSetBindGroup(rp, 0, fsr ? g_fsr.group : g_blit_group, 0, nullptr);
++        }
+         wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+         if (g_overlay.on && g_overlay.group && g_surface_width && g_surface_height) {
+             // the panel's own rectangle, cut to the window (a window made smaller than the panel shows its top left part)
+@@ -3823,7 +3853,22 @@
+     limits.maxBufferSize = supported.maxBufferSize;
+     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
+     dd.requiredLimits = &limits;
+-    WGPUFeatureName features[2];
++    WGPUFeatureName features[4];
++#if TK5_TEMPORAL
++    const auto formats=static_cast<WGPUFeatureName>(WGPUNativeFeature_TextureAdapterSpecificFormatFeatures);
++    const std::string preset=os::env("TK5_FSR31");
++    g_temporal_supported=(preset=="native" || preset=="quality" || preset=="balanced" || preset=="performance" || preset=="ultra") && !selected_dx12 &&
++        supported.maxStorageTexturesPerShaderStage>=6 && wgpuAdapterHasFeature(adapter,formats) &&
++        wgpuAdapterHasFeature(adapter,WGPUFeatureName_Float32Filterable) &&
++        supported.maxStorageBufferBindingSize >= (10ull<<20)*requested_scale*requested_scale;
++    if(g_temporal_supported){
++        limits.maxStorageTexturesPerShaderStage=std::min(12u,supported.maxStorageTexturesPerShaderStage);
++        features[dd.requiredFeatureCount++]=formats;
++        features[dd.requiredFeatureCount++]=WGPUFeatureName_Float32Filterable;
++        g_temporal.ratio=preset=="native"?1.f:preset=="quality"?1.5f:preset=="balanced"?1.7f:preset=="ultra"?3.f:2.f;
++        g_temporal.setJitter(0);
++    } else if(!preset.empty()) std::fprintf(stderr,"[fsr31] adapter unavailable, using standard presentation\n");
++#endif
+     g_timestamps = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery);
+     if (g_timestamps) features[dd.requiredFeatureCount++] = WGPUFeatureName_TimestampQuery;
+     if (hw::enabled() && wgpuAdapterHasFeature(adapter, WGPUFeatureName_DualSourceBlending)) features[dd.requiredFeatureCount++] = WGPUFeatureName_DualSourceBlending;  // stored alpha in one draw; asked for only when the card path is on and the adapter offers it
+@@ -3962,7 +4007,11 @@
+     g_tables = make_buffer(tables.size() * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+     wgpuQueueWriteBuffer(g_queue, g_tables, 0, tables.data(), tables.size() * 4);
+     g_clut = make_buffer(static_cast<std::uint64_t>(kClutSlots) * kClutEntries * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
+-    g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
++    std::uint64_t scratch_words=static_cast<std::uint64_t>(g_copy_words)+2ull*g_field_words;
++#if TK5_TEMPORAL
++    if(g_temporal_supported){g_depth_base=static_cast<unsigned>(scratch_words);scratch_words+=g_field_words;}
++#endif
++    g_scratch = make_buffer(scratch_words * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
+     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+     init_tex_overrides();
+     const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (g_tex_overrides_enabled ? kDecodedOverrideWords : 0);
+@@ -4187,7 +4236,20 @@
+         if (count < 3) return;
+         // the corners, the edge rule and the box as vectors (setup.hpp; tests/draw_setup.cpp checks it against the scalar arithmetic)
+         int box[4];
+-        if (!prim_setup::triangle(rec, box, v, ofx, ofy, samples, setup[10], setup[11], fst, iip)) return;
++        int dx=0,dy=0;
++#if TK5_TEMPORAL
++        if(g_temporal.ready && (flags & 512u) && setup[1]!=setup[5]){
++            if(!(c.zbuf >> 32 & 1u)){
++            auto& depth=g_scene_depth[setup[1]/32];
++            depth.bp=setup[5];depth.psm=setup[6];depth.bw=setup[2];++depth.count;
++            }
++            const float rw=g_temporal.width?float(g_temporal.width):float(640*g_scale);
++            const float rh=g_temporal.height?float(g_temporal.height):float(448*g_scale);
++            dx=int(std::round(16.f*g_temporal.jx*(g_last_width?g_last_width:640)/rw));
++            dy=int(std::round(16.f*g_temporal.jy*(g_last_height?g_last_height:448)/rh));
++        }
++#endif
++        if (!prim_setup::triangle(rec, box, v, ofx-dx, ofy-dy, samples, setup[10], setup[11], fst, iip)) return;
+         minx = box[0];
+         miny = box[1];
+         maxx = box[2];
+@@ -4885,6 +4947,12 @@
+     g_surface_height = target.height;
+     configure_surface();
+ 
++#if TK5_TEMPORAL
++    if(g_temporal_supported && !g_temporal.ready){
++        if(!g_temporal.init(g_device,g_queue,g_surface_format,os::env("TK5_FSR31_DIR")))
++            std::fprintf(stderr,"[fsr31] shader files unavailable, using standard presentation\n");
++    }
++#endif
+     WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
+     source.code = view(kBlitShader);
+     WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+@@ -5068,8 +5136,21 @@
+ 
+ std::uint32_t display_params(const DisplaySource &src, std::uint32_t scratch_at) {
+     const DisplayOverlay &o = src.overlay;
++    unsigned depthBase=0,zbp=0,zpsm=0,zbw=0;
++#if TK5_TEMPORAL
++    if(g_temporal.ready && scratch_at==field_base(g_field) && src.fbp/32<g_scene_depth.size()){
++        auto depth=g_scene_depth[src.fbp/32];
++        if(!depth.count)for(auto& d:g_scene_depth)if(d.count>depth.count)depth=d;
++        g_scene_depth.fill({});
++        const unsigned gameFrame=ps2::gs::present_frame();
++        g_scene_cut=(g_previous_game_frame && (gameFrame<g_previous_game_frame || gameFrame-g_previous_game_frame>2)) || !depth.count || !g_frame_depth.count || depth.bp!=g_frame_depth.bp || depth.psm!=g_frame_depth.psm || src.width!=g_last_width || src.height!=g_last_height;
++        g_previous_game_frame=gameFrame;
++        g_frame_depth=depth;
++        if(depth.count){depthBase=g_depth_base;zbp=depth.bp;zpsm=depth.psm;zbw=depth.bw;}
++    }
++#endif
+     return push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, scratch_at,
+-                        o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height});
++                        o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height,depthBase,zbp,zpsm,zbw});
+ }
+ 
+ bool present(const DisplaySource &src) {
+@@ -5122,6 +5203,9 @@
+     ps2::hitch::enter_present_stage("submitting the picture (submit)");
+     post::g_present_texture = st.texture;
+     submit(target);
++#if TK5_TEMPORAL
++    if(g_temporal.ready)g_temporal.setJitter(g_field);
++#endif
+     post::g_present_texture = nullptr;
+     if (log.on) log.lap(log.submit);
+     if (!post::g_presented_async) {  // else the submit thread presents it and releases the texture (post)
+--- a/runtime/src/gs/gpu/gs.wgsl
++++ b/runtime/src/gs/gpu/gs.wgsl
+@@ -520,6 +520,12 @@
+     let at = prm(8u) + gid.y * w + gid.x;
+     if (at < arrayLength(&scratch)) {
+         scratch[at] = c;
++        if(prm(19u)!=0u){
++            let zpsm=prm(21u);
++            let z=read_sample(zpsm,prm(20u),prm(22u),prm(3u)+gid.x/SCALE,prm(4u)+sy/SCALE,(sy%SCALE)*SCALE+gid.x%SCALE);
++            let range=select(select(65535.0,16777215.0,zpsm==PSMZ24),4294967295.0,zpsm==PSMZ32);
++            scratch[prm(19u)+gid.y*w+gid.x]=bitcast<u32>(f32(z)/range);
++        }
+     }
+ }
+ 
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -1860,6 +1860,24 @@
+         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+         return false;
+     }
++#ifdef _WIN32
++    const auto temporalPreset=ps2::os::env("TK5_FSR31");
++    if(temporalPreset=="native" || temporalPreset=="quality" || temporalPreset=="balanced" || temporalPreset=="performance" || temporalPreset=="ultra"){
++        int width=0,height=0;
++        SDL_GetWindowSizeInPixels(g_window,&width,&height);
++        const float aspect=ps2::g_options.widescreen?16.f/9:4.f/3;
++        const float viewport=std::min(float(width),height*aspect);
++        const float ratio=temporalPreset=="native"?1.f:temporalPreset=="quality"?1.5f:temporalPreset=="balanced"?1.7f:temporalPreset=="ultra"?3.f:2.f;
++        if(width>0 && height>0){
++            g_scale_locked=true;
++            const int required=std::clamp(int(std::ceil(std::max(viewport/640.f,viewport/(aspect*448.f))/ratio)),1,6);
++            g_scale_now=g_scale_next=std::max(g_scale_now,required);
++            ps2::os::set_env("PS2_SCALE",std::to_string(g_scale_now));
++            ps2::os::set_env("PS2_GPU_HW","0");
++            std::fprintf(stderr,"[fsr31] initial viewport %.0fx%.0f, GS scale %dx\n",viewport,viewport/aspect,g_scale_now);
++        }
++    }
++#endif
+     SDL_ShowWindow(g_window);
+     SDL_RaiseWindow(g_window);
+ #ifdef _WIN32
+--- a/runtime/src/gs/gpu/fsr31.hpp
++++ b/runtime/src/gs/gpu/fsr31.hpp
+@@ -0,0 +1,214 @@
++#pragma once
++// Windows WebGPU host for the FidelityFX 3.1.4 Vulkan shader permutations in patches/fsr31.
++// The two SPD reductions are limited to six levels, so tiles never synchronize through an image.
++namespace temporal {
++using U = std::uint32_t;
++inline WGPUStringView str(const char* s) { return {s, std::strlen(s)}; }
++enum Resource { ColorA, ColorB, Depth, Flow, Mask, DilatedFlow, DilatedDepth, Reconstructed,
++    FarDepth, LumaA, LumaB, FrameInfo, Counter, Pyramid, Mip0, Mip1, Mip2, Mip3, Mip4, Mip5,
++    HalfDepth, Shade, Exposure, AccA, AccB, Masks, Locks, HistA, HistB, Instability,
++    UpA, UpB, Output, Constants, InputCfg, Scratch, LinearSampler, Resources };
++struct Slot { WGPUTexture texture{}; WGPUTextureView view{}; WGPUBuffer buffer{}; WGPUSampler sampler{}; };
++enum Stage { Unpack, FlowStage, Prepare, LumaPyramid, ShadePyramid, Shading, Reactivity, Stability, Accumulate, Stages };
++struct Binding { U binding; Resource resource; };
++struct Fsr {
++    WGPUDevice dev{}; WGPUQueue queue{};
++    Slot slots[Resources]{};
++    WGPUComputePipeline pipelines[Stages]{};
++    WGPUBindGroup groups[2][Stages]{}, showGroup{};
++    WGPURenderPipeline show{};
++    U width{},height{},outW{},outH{}, frames{}, lastField{},lastTooLargeW{},lastTooLargeH{};
++    bool reportedHistory{};
++    float ratio{}, jx{}, jy{}, prevX{}, prevY{};
++    bool ready{};
++    std::filesystem::path folder;
++    static float halton(U i,U base) {
++        float v=0, f=1; while(i){ f/=base; v+=f*(i%base); i/=base; } return v;
++    }
++    void setJitter(U field) {
++        const U phases=std::max(8u,U(8*ratio*ratio)), i=1+field%phases;
++        jx=halton(i,2)-0.5f; jy=halton(i,3)-0.5f;
++    }
++    static U ceilDiv(U a,U b) {return (a+b-1)/b;}
++    static Resource swap(Resource r,bool odd) {
++        if(odd) for(auto first:{ColorA,LumaA,AccA,HistA,UpA}){
++            if(r==first)return Resource(first+1);
++            if(r==first+1)return first;
++        }
++        return r;
++    }
++    // wgpu-native invokes AllowSpontaneous error-scope callbacks when polled.
++    bool popScope(){
++        struct Status { bool done=false,ok=false; } status;
++        WGPUPopErrorScopeCallbackInfo cb=WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
++        cb.mode=WGPUCallbackMode_AllowSpontaneous;cb.userdata1=&status;
++        cb.callback=[](WGPUPopErrorScopeStatus result,WGPUErrorType type,WGPUStringView msg,void* ud,void*){
++            auto& st=*static_cast<Status*>(ud);st.ok=result==WGPUPopErrorScopeStatus_Success && type==WGPUErrorType_NoError;
++            if(!st.ok)std::fprintf(stderr,"[fsr31] %.*s\n",int(msg.length),msg.data?msg.data:"");
++            st.done=true;
++        };
++        wgpuDevicePopErrorScope(dev,cb);
++        while(!status.done)wgpuDevicePoll(dev,true,nullptr);
++        return status.ok;
++    }
++    void releaseImages() {
++        for(auto& pair:groups) for(auto& g:pair) if(g){wgpuBindGroupRelease(g);g=nullptr;}
++        if(showGroup){wgpuBindGroupRelease(showGroup);showGroup=nullptr;}
++        for(int i=0;i<Resources;i++){
++            auto& s=slots[i];
++            if(s.view)wgpuTextureViewRelease(s.view);
++            if(s.texture)wgpuTextureRelease(s.texture);
++            if(s.buffer && i!=Scratch)wgpuBufferRelease(s.buffer);
++            if(s.sampler)wgpuSamplerRelease(s.sampler);
++            s={};
++        }
++        frames=0;
++    }
++    void tex(Resource r,WGPUTextureFormat f,U w,U h,U levels=1) {
++        WGPUTextureDescriptor d=WGPU_TEXTURE_DESCRIPTOR_INIT;
++        d.size={w,h,1};d.dimension=WGPUTextureDimension_2D;d.format=f;
++        d.mipLevelCount=levels;d.sampleCount=1;d.usage=WGPUTextureUsage_TextureBinding|WGPUTextureUsage_StorageBinding|WGPUTextureUsage_CopyDst;
++        auto& s=slots[r];s.texture=wgpuDeviceCreateTexture(dev,&d);s.view=wgpuTextureCreateView(s.texture,nullptr);
++    }
++    void buf(Resource r,std::uint64_t bytes,WGPUBufferUsage use){
++        WGPUBufferDescriptor b=WGPU_BUFFER_DESCRIPTOR_INIT;b.size=bytes;b.usage=use|WGPUBufferUsage_CopyDst;
++        slots[r].buffer=wgpuDeviceCreateBuffer(dev,&b);
++    }
++    WGPUBindGroup group(WGPUBindGroupLayout layout,bool odd,std::initializer_list<Binding> list){
++        std::vector<WGPUBindGroupEntry> entries;
++        for(auto b:list){
++            const auto& s=slots[swap(b.resource,odd)];
++            WGPUBindGroupEntry e=WGPU_BIND_GROUP_ENTRY_INIT;e.binding=b.binding;
++            e.textureView=s.view;e.buffer=s.buffer;e.sampler=s.sampler;if(s.buffer)e.size=WGPU_WHOLE_SIZE;
++            entries.push_back(e);
++        }
++        WGPUBindGroupDescriptor d=WGPU_BIND_GROUP_DESCRIPTOR_INIT;d.layout=layout;d.entryCount=entries.size();d.entries=entries.data();
++        auto g=wgpuDeviceCreateBindGroup(dev,&d);wgpuBindGroupLayoutRelease(layout);return g;
++    }
++    bool init(WGPUDevice device,WGPUQueue q,WGPUTextureFormat surface,const std::string& path){
++        dev=device;queue=q;folder=ps2::os::path(path);
++        std::ifstream wf(folder/"tekken.wgsl",std::ios::binary);
++        std::string text((std::istreambuf_iterator<char>(wf)),{});if(text.empty())return false;
++        WGPUShaderSourceWGSL wg=WGPU_SHADER_SOURCE_WGSL_INIT;wg.code={text.data(),text.size()};
++        WGPUShaderModuleDescriptor md=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;md.nextInChain=&wg.chain;
++        wgpuDevicePushErrorScope(dev,WGPUErrorFilter_Validation);
++        auto local=wgpuDeviceCreateShaderModule(dev,&md);
++        const char* files[Stages]={"unpack","flow","prepare_inputs","luma_pyramid","shading_change_pyramid","shading_change","prepare_reactivity","luma_instability","accumulate"};
++        for(int i=0;i<Stages;i++){
++            auto module=local;
++            if(i>=Prepare){
++                std::ifstream f(folder/(std::string(files[i])+".spv"),std::ios::binary|std::ios::ate);
++                const auto size=f.tellg();if(size<=0 || size>1048576 || size%4!=0){wgpuShaderModuleRelease(local);popScope();return false;}
++                std::vector<U> words(static_cast<size_t>(size)/4);f.seekg(0);f.read(reinterpret_cast<char*>(words.data()),size);
++                if(!f || words[0]!=0x07230203){wgpuShaderModuleRelease(local);popScope();return false;}
++                WGPUShaderSourceSPIRV sp=WGPU_SHADER_SOURCE_SPIRV_INIT;sp.code=words.data();sp.codeSize=words.size();
++                md.nextInChain=&sp.chain;md.label=str(files[i]);module=wgpuDeviceCreateShaderModule(dev,&md);
++            }
++            WGPUComputePipelineDescriptor pd=WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;pd.label=str(files[i]);
++            pd.compute.module=module;pd.compute.entryPoint=str(i<Prepare?files[i]:"main");pipelines[i]=wgpuDeviceCreateComputePipeline(dev,&pd);
++            if(i>=Prepare)wgpuShaderModuleRelease(module);
++        }
++        WGPUColorTargetState ct=WGPU_COLOR_TARGET_STATE_INIT;ct.format=surface;
++        WGPUFragmentState frag=WGPU_FRAGMENT_STATE_INIT;frag.module=local;frag.entryPoint=str("display");frag.targets=&ct;frag.targetCount=1;
++        WGPURenderPipelineDescriptor rd=WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;rd.vertex.module=local;rd.vertex.entryPoint=str("vs");rd.fragment=&frag;
++        show=wgpuDeviceCreateRenderPipeline(dev,&rd);wgpuShaderModuleRelease(local);
++        ready=popScope();return ready;
++    }
++    void resize(U w,U h,U ow,U oh,WGPUBuffer scratch) {
++        releaseImages();
++        wgpuDevicePushErrorScope(dev,WGPUErrorFilter_OutOfMemory);
++        wgpuDevicePushErrorScope(dev,WGPUErrorFilter_Validation);
++        width=w;height=h;outW=ow;outH=oh;
++        const U hw=std::max(1u,w/2),hh=std::max(1u,h/2);
++        for(auto r:{ColorA,ColorB,HistA,HistB})tex(r,WGPUTextureFormat_RGBA16Float,w,h);
++        for(auto r:{UpA,UpB,Output})tex(r,WGPUTextureFormat_RGBA16Float,ow,oh);
++        for(auto r:{LumaA,LumaB,FarDepth,Instability})tex(r,WGPUTextureFormat_R16Float,w,h);
++        for(auto r:{Mask,AccA,AccB})tex(r,WGPUTextureFormat_R8Unorm,w,h);
++        for(auto r:{Depth,DilatedDepth})tex(r,WGPUTextureFormat_R32Float,w,h);
++        for(auto r:{Flow,DilatedFlow})tex(r,WGPUTextureFormat_RG16Float,w,h);
++        tex(Masks,WGPUTextureFormat_RGBA8Unorm,w,h);tex(Locks,WGPUTextureFormat_R8Unorm,ow,oh);
++        tex(Shade,WGPUTextureFormat_R8Unorm,hw,hh);tex(HalfDepth,WGPUTextureFormat_R16Float,hw,hh);
++        tex(FrameInfo,WGPUTextureFormat_RGBA32Float,1,1);tex(Exposure,WGPUTextureFormat_RG32Float,1,1);
++        tex(Pyramid,WGPUTextureFormat_RG16Float,hw,hh,6);
++        for(U i=0;i<6;i++){
++            WGPUTextureViewDescriptor vd=WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;vd.baseMipLevel=i;vd.mipLevelCount=1;
++            slots[Mip0+i].view=wgpuTextureCreateView(slots[Pyramid].texture,&vd);
++        }
++        buf(Reconstructed,4ull*w*h,WGPUBufferUsage_Storage);buf(Counter,4,WGPUBufferUsage_Storage);
++        buf(Constants,240,WGPUBufferUsage_Uniform);buf(InputCfg,48,WGPUBufferUsage_Uniform);slots[Scratch].buffer=scratch;
++        WGPUSamplerDescriptor sd=WGPU_SAMPLER_DESCRIPTOR_INIT;sd.magFilter=sd.minFilter=WGPUFilterMode_Linear;sd.mipmapFilter=WGPUMipmapFilterMode_Linear;
++        slots[LinearSampler].sampler=wgpuDeviceCreateSampler(dev,&sd);
++        for(int i=0;i<2;i++){
++            auto bind=[&](Stage s,std::initializer_list<Binding> b){groups[i][s]=group(wgpuComputePipelineGetBindGroupLayout(pipelines[s],0),i,b);};
++            bind(Unpack,{{0,InputCfg},{1,Scratch},{2,ColorA},{3,Depth}});
++            bind(FlowStage,{{0,InputCfg},{4,ColorA},{5,ColorB},{6,Flow},{7,Mask}});
++            bind(Prepare,{{0,Flow},{1,Depth},{2,ColorA},{3,DilatedFlow},{4,DilatedDepth},{5,Reconstructed},{6,FarDepth},{7,LumaA},{8,Constants}});
++            bind(LumaPyramid,{{0,LumaA},{1,FarDepth},{2,Counter},{3,FrameInfo},{9,Mip5},{10,HalfDepth},{11,Constants}});
++            bind(ShadePyramid,{{0,LumaA},{1,LumaB},{2,DilatedFlow},{3,Exposure},{4,Counter},{5,Mip0},{6,Mip1},{7,Mip2},{8,Mip3},{9,Mip4},{10,Mip5},{11,Constants}});
++            bind(Shading,{{0,Pyramid},{1,Shade},{2,Constants},{4,LinearSampler}});
++            bind(Reactivity,{{0,Reconstructed},{1,DilatedFlow},{2,DilatedDepth},{3,Mask},{4,Mask},{5,AccB},{6,Shade},{7,LumaA},{8,Exposure},{9,Masks},{10,Locks},{11,AccA},{12,Constants},{14,LinearSampler}});
++            bind(Stability,{{0,Exposure},{1,Masks},{2,DilatedFlow},{4,HistB},{6,LumaA},{7,HistA},{8,Instability},{9,Constants},{11,LinearSampler}});
++            bind(Accumulate,{{0,Exposure},{1,Masks},{2,DilatedFlow},{3,UpB},{5,HalfDepth},{7,Instability},{8,ColorA},{9,UpA},{10,Output},{11,Locks},{12,Constants},{14,LinearSampler}});
++        }
++        showGroup=group(wgpuRenderPipelineGetBindGroupLayout(show,0),false,{{8,Output}});
++        const bool valid=popScope();const bool allocated=popScope();
++        if(!valid || !allocated){ready=false;releaseImages();std::fprintf(stderr,"[fsr31] disabled for this session\n");return;}
++        std::fprintf(stderr,"[fsr31] %s %ux%u -> %ux%u\n",ratio==1?"Native AA":"upscale",w,h,ow,oh);
++    }
++    bool encode(WGPUCommandEncoder enc,WGPUBuffer scratch,U sw,U sh,U ow,U oh,U colorBase,U depthBase,U field,bool forceReset){
++        if(!ready || ow<64 || oh<64 || !sw || !sh)return false;
++        const U w=std::max(64u,U(std::round(ow/ratio))), h=std::max(64u,U(std::round(oh/ratio)));
++        // A window can be dragged to a larger display after the GS raster was allocated.
++        // Keep a genuine 1:1 input in Native AA instead of fabricating samples from an undersized buffer.
++        if(ratio==1.f && (w>sw || h>sh)){
++            if(lastTooLargeW!=ow || lastTooLargeH!=oh){
++                std::fprintf(stderr,"[fsr31] Native AA needs a larger GS render target for %ux%u; reopen at this size\n",ow,oh);
++                lastTooLargeW=ow;lastTooLargeH=oh;
++            }
++            frames=0;return false;
++        }
++        if(w!=width || h!=height || ow!=outW || oh!=outH){
++            resize(w,h,ow,oh,scratch);
++            if(!ready)return false;
++        }
++        const bool reset=forceReset || field!=lastField+1 || !frames;
++        if(reset)frames=0;
++        const U dims[]={w,h,w,h,ow,oh,ow,oh,w,h,ow,oh};
++        // Match the std140 offsets of FsrConstants and SpdConstants in the SDK.
++        std::array<U,60> cb{};std::copy_n(dims,12,cb.begin());
++        auto fl=[&](int i,float v){std::memcpy(&cb[i],&v,4);};
++        const float aspect=float(ow)/oh,tanY=0.57735027f;
++        fl(12,-0.000001f);fl(13,0.1f);fl(14,tanY*aspect);fl(15,tanY);
++        fl(16,jx);fl(17,jy);fl(18,reset?jx:prevX);fl(19,reset?jy:prevY);
++        fl(20,1);fl(21,1);fl(22,float(w)/ow);fl(23,float(h)/oh);
++        fl(26,tanY*aspect);fl(27,float(std::max(8u,U(8*ratio*ratio))));
++        fl(28,1.f/60);fl(29,1);fl(30,1);fl(31,float(frames));fl(32,1);fl(33,1);fl(34,1);fl(35,1.f/3);fl(36,-1.f/3);
++        cb[52]=6;cb[53]=ceilDiv(w,64)*ceilDiv(h,64);cb[56]=w;cb[57]=h;
++        struct InputParams {U sw,sh,w,h,color,depth,reset,pad;float dx,dy,pad2,pad3;};
++        InputParams inputs{sw,sh,w,h,colorBase,depthBase,U(reset),0,prevX-jx,prevY-jy,0,0};
++        wgpuQueueWriteBuffer(queue,slots[InputCfg].buffer,0,&inputs,sizeof inputs);
++        wgpuQueueWriteBuffer(queue,slots[Constants].buffer,0,cb.data(),sizeof cb);
++        wgpuCommandEncoderClearBuffer(enc,slots[Reconstructed].buffer,0,WGPU_WHOLE_SIZE);
++        wgpuCommandEncoderClearBuffer(enc,slots[Counter].buffer,0,WGPU_WHOLE_SIZE);
++        for(int s=0;s<Stages;s++){
++            U x=w,y=h,block=8;
++            if(s==FlowStage)block=32;
++            if(s==LumaPyramid || s==ShadePyramid)block=64;
++            if(s==Shading){x=w/2;y=h/2;}
++            if(s==Accumulate){x=ow;y=oh;}
++            WGPUComputePassDescriptor desc=WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
++            auto pass=wgpuCommandEncoderBeginComputePass(enc,&desc);
++            wgpuComputePassEncoderSetPipeline(pass,pipelines[s]);
++            wgpuComputePassEncoderSetBindGroup(pass,0,groups[frames%2][s],0,nullptr);
++            wgpuComputePassEncoderDispatchWorkgroups(pass,ceilDiv(x,block),ceilDiv(y,block),1);
++            wgpuComputePassEncoderEnd(pass);wgpuComputePassEncoderRelease(pass);
++        }
++        prevX=jx;prevY=jy;lastField=field;++frames;
++        if(frames==16 && !reportedHistory){
++            std::fprintf(stderr,"[fsr31] temporal history active for 16 consecutive game frames\n");
++            reportedHistory=true;
++        }
++        return true;
++    }
++};
++}
+--- a/runtime/src/gs/gpu/hwdraw.cpp
++++ b/runtime/src/gs/gpu/hwdraw.cpp
+@@ -48,6 +48,7 @@
+ #ifndef __EMSCRIPTEN__
+ 
+ #include "ps2/os.hpp"
++#include "ps2/system.hpp"
+ #include "../gs.hpp"
+ #include "hwcache.hpp"
+ 
+@@ -1916,14 +1917,18 @@
+ std::uint64_t g_async_done = 0, g_async_failed = 0;
+ std::string g_pipes_path;
+ std::set<std::uint32_t> g_pipes_known;
++bool g_startup_pipelines_only = false;
++std::atomic<unsigned> g_pipeline_build_count{0};
++unsigned g_startup_builds = 0, g_deferred_keys = 0;
+ void record_pipeline_key(std::uint32_t key) {
+     if (g_pipes_path.empty() || !g_pipes_known.insert(key).second) return;
+-    std::ofstream out(g_pipes_path, std::ios::app);
++    std::ofstream out(os::path(g_pipes_path), std::ios::app);
+     char line[16];
+     std::snprintf(line, sizeof line, "%08x\n", key);
+     out << line;
+ }
+ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_only) {
++    ++g_pipeline_build_count;
+     const bool dual = g_dual && l.alpha_two && !depth_only && !alpha_only;
+     Context &c = *g_gpu.ctx;
+     WGPUVertexAttribute attrs[6] = {};
+@@ -2087,6 +2092,14 @@
+ WGPURenderPipeline pipeline_for(const Look &l, bool depth_only, bool alpha_only = false, bool async = false) {
+     const std::uint32_t key = pipe_key(l, depth_only, alpha_only);
+     if (const auto it = g_gpu.pipelines.find(key); it != g_gpu.pipelines.end()) return it->second;
++    if (g_startup_pipelines_only) {
++        // The caller routes the complete shape through the precompiled GS compute renderer.
++        // Remember each new variant once for the next launch, including multipass companions.
++        record_pipeline_key(key);
++        g_gpu.pipelines.emplace(key, nullptr);
++        ++g_deferred_keys;
++        return nullptr;
++    }
+     if (async) {
+         if (g_pending.count(key)) return nullptr;
+         if (!g_pipe_worker) g_pipe_worker = new PipeWorker();
+@@ -3152,14 +3165,14 @@
+     std::string path = os::env("PS2_HW_PIPELINES");
+     if (path.empty()) {
+         const std::string rec = os::env("PS2_VU_RECORD");  // the folder of the recorded vector programs (the window sets it): the list lies next to it
+-        if (rec.empty()) return;
++        if (rec.empty() && ps2::g_options.game_dir.empty()) return;
+         std::error_code ec;
+-        const std::filesystem::path dir = std::filesystem::path(rec).parent_path() / "hw";
++        const auto dir = (rec.empty() ? os::path(ps2::g_options.game_dir) : os::path(rec).parent_path()) / "hw";
+         std::filesystem::create_directories(dir, ec);
+-        path = (dir / "pipelines.txt").string();
++        path = os::utf8(dir / "pipelines.txt");
+     }
+     g_pipes_path = path;
+-    std::ifstream in(path);
++    std::ifstream in(os::path(path));
+     std::vector<std::uint32_t> keys;
+     for (std::string line; std::getline(in, line);) {
+         char *end = nullptr;
+@@ -4570,6 +4583,9 @@
+         std::fprintf(stderr, " (load, store, depth store, depth load, -, display, draw same picture, same picture later, other picture, other picture later, copy)\n");
+     }
+     const Stats &s = LV.st;
++    if (g_startup_pipelines_only)
++        std::fprintf(stderr, "[shaders] hardware draw variants: %u startup, %u gameplay builds, %u new keys for next launch\n",
++                     g_startup_builds, g_pipeline_build_count.load() - g_startup_builds, g_deferred_keys);
+     std::fprintf(stderr, "[hw-live] batches: card %llu (%llu shapes, %llu runs, %llu draws), painter %llu (%llu shapes), fallbacks %llu\n", static_cast<unsigned long long>(s.card_batches),
+                  static_cast<unsigned long long>(s.card_shapes), static_cast<unsigned long long>(s.runs), static_cast<unsigned long long>(s.draws), static_cast<unsigned long long>(s.painter_batches),
+                  static_cast<unsigned long long>(s.painter_shapes), static_cast<unsigned long long>(s.fallbacks));
+@@ -4766,7 +4782,15 @@
+     LV.dummy_tex = memlog::new_texture(ctx.device, &td);
+     LV.dummy_view = wgpuTextureCreateView(LV.dummy_tex, nullptr);
+     g_async_pipes = os::env("PS2_GPU_HW_ASYNC") != "0";
++#ifdef _WIN32
++    g_startup_pipelines_only = false;
++    load_pipeline_keys();  // joins the preload worker before the first game frame
++    g_startup_builds = g_pipeline_build_count.load();
++    g_deferred_keys = 0;
++    g_startup_pipelines_only = true;
++#else
+     if (g_async_pipes) load_pipeline_keys();
++#endif
+     LV.on = true;
+     std::fprintf(stderr, "[hw-live] the running game draws its plain shapes through the card path (PS2_GPU_HW=1)%s%s; dual-source blending %s\n", g_eager ? ", EAGER" : "", g_log ? ", LOG" : "", g_dual ? "on" : "off");
+     return true;
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -2658,7 +2658,7 @@
+     g_fsr.group = wgpuDeviceCreateBindGroup(g_device, &bd);
+     wgpuBindGroupLayoutRelease(layout);
+     if (g_fsr.group)
+-        std::fprintf(stderr, "[fsr1] EASU + RCAS: %ux%u -> %ux%u\n", g_last_width * g_scale, g_last_height * g_scale, width, height);
++        std::fprintf(stderr, "[fsr1] EASU + RCAS target: %ux%u\n", width, height);
+     return g_fsr.group != nullptr;
+ }
+ 
+@@ -4873,6 +4873,8 @@
+     }
+ }
+ 
++namespace { bool make_overlay_pipeline(); }
++
+ bool attach_surface(const SurfaceTarget &target) {
+     if (g_mode != Mode::primary || !g_device) return false;
+     post::drain();
+@@ -5011,6 +5013,24 @@
+     bd.entries = be;
+     g_blit_group = wgpuDeviceCreateBindGroup(g_device, &bd);
+     wgpuBindGroupLayoutRelease(layout);
++#ifdef _WIN32
++    if (g_blit) {
++        if (!g_overlay.pipeline) make_overlay_pipeline();
++        const float aspect = g_options.widescreen ? 16.f / 9 : 4.f / 3;
++        const float viewport = std::min(float(target.width), float(target.height) * aspect);
++        const auto width = static_cast<unsigned>(std::round(viewport));
++        const auto height = static_cast<unsigned>(std::round(viewport / aspect));
++        if (g_fsr.easu && g_fsr.rcas && width >= 640 * g_scale && height >= 448 * g_scale)
++            prepare_fsr_target(width, height);
++#if TK5_TEMPORAL
++        if (g_temporal.ready && width >= 64 && height >= 64) {
++            const auto render_width = std::max(64u, unsigned(std::round(width / g_temporal.ratio)));
++            const auto render_height = std::max(64u, unsigned(std::round(height / g_temporal.ratio)));
++            g_temporal.resize(render_width, render_height, width, height, g_scratch);
++        }
++#endif
++    }
++#endif
+     return g_blit != nullptr;
+ }
+ 
+@@ -5328,7 +5348,11 @@
+         g_overlay.on = false;
+         return;
+     }
++#ifdef _WIN32
++    if (!g_overlay.pipeline) return; // already attempted during startup
++#else
+     if (!g_overlay.pipeline && !make_overlay_pipeline()) return;
++#endif
+     const std::uint64_t bytes = static_cast<std::uint64_t>(width) * height * 4;
+     if (bytes > g_overlay.capacity) {
+         if (g_overlay.group) wgpuBindGroupRelease(g_overlay.group);
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -2040,8 +2040,34 @@
+ #endif
+ 
+ int run_window(const std::function<int()> &emulate) {
++#ifdef _WIN32
++    const auto shader_start = std::chrono::steady_clock::now();
++    SDL_SetWindowTitle(g_window, "Tekken 5 - Preparando shaders...");
++    SDL_SysWMinfo native;
++    SDL_VERSION(&native.version);
++    if (SDL_GetWindowWMInfo(g_window, &native) && native.subsystem == SDL_SYSWM_WINDOWS) {
++        HWND hwnd = native.info.win.window;
++        RECT rect{};
++        GetClientRect(hwnd, &rect);
++        if (HDC dc = GetDC(hwnd)) {
++            FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
++            auto font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
++            SetBkMode(dc, TRANSPARENT);
++            SetTextColor(dc, RGB(255, 255, 255));
++            DrawTextW(dc, L"Preparando shaders...", -1, &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
++            SelectObject(dc, font);
++            ReleaseDC(hwnd, dc);
++        }
++    }
++#endif
+     ps2::init_graphics();
+     g_gpu_present = attach_gpu();
++#ifdef _WIN32
++    refresh_title();
++    if (g_gpu_present)
++        std::fprintf(stderr, "[shaders] startup preparation finished before gameplay in %.0f ms\n",
++                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - shader_start).count());
++#endif
+     std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
+     if (!g_gpu_present && !create_renderer()) return 1;
+     const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
+--- a/runtime/src/vu_live.cpp
++++ b/runtime/src/vu_live.cpp
+@@ -307,6 +307,12 @@
+     }
+     if (files) say("loaded %zu compiled vector programs from %zu files in %s", loaded, files, cache.c_str());
+ 
++    // The Tekken launcher rebuilds recorded vector programs before starting the next session.
++    // Previously compiled libraries above remain available to the interpreter dispatch table.
++    if (ps2::os::env("TK5_VU_CACHE_ONLY") == "1") {
++        say("using the startup cache; new vector programs are recorded for the next launch");
++        return;
++    }
+     g->compiler = lb::find_compiler();
+     if (g->compiler.empty()) {
+         say("no C++ compiler found (PS2_VU_CXX names one, or put one in a compiler folder next to the runner): vector programs the build does not know run in the interpreter");
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -2808,7 +2808,7 @@
+         if(g_temporal.ready && g_frame_depth.count){
+             if(g_temporal.lastField==g_field && g_temporal.frames)temporalFrame=true; // paused overlay redraw
+             else temporalFrame=g_temporal.encode(enc,g_scratch,g_last_width*g_scale,g_last_height*g_scale,width,height,
+-                field_base(g_field-1),g_depth_base,g_field,g_scene_cut);
++                field_base(g_field-1),g_depth_base,post::g_blit[4] ? field_base(g_field) : field_base(g_field-1),g_field,g_scene_cut);
+         }
+ #endif
+         if (fsr && !temporalFrame) {
+@@ -3866,7 +3866,6 @@
+         features[dd.requiredFeatureCount++]=formats;
+         features[dd.requiredFeatureCount++]=WGPUFeatureName_Float32Filterable;
+         g_temporal.ratio=preset=="native"?1.f:preset=="quality"?1.5f:preset=="balanced"?1.7f:preset=="ultra"?3.f:2.f;
+-        g_temporal.setJitter(0);
+     } else if(!preset.empty()) std::fprintf(stderr,"[fsr31] adapter unavailable, using standard presentation\n");
+ #endif
+     g_timestamps = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery);
+@@ -4236,20 +4235,16 @@
+         if (count < 3) return;
+         // the corners, the edge rule and the box as vectors (setup.hpp; tests/draw_setup.cpp checks it against the scalar arithmetic)
+         int box[4];
+-        int dx=0,dy=0;
+ #if TK5_TEMPORAL
+-        if(g_temporal.ready && (flags & 512u) && setup[1]!=setup[5]){
+-            if(!(c.zbuf >> 32 & 1u)){
+-            auto& depth=g_scene_depth[setup[1]/32];
+-            depth.bp=setup[5];depth.psm=setup[6];depth.bw=setup[2];++depth.count;
+-            }
+-            const float rw=g_temporal.width?float(g_temporal.width):float(640*g_scale);
+-            const float rh=g_temporal.height?float(g_temporal.height):float(448*g_scale);
+-            dx=int(std::round(16.f*g_temporal.jx*(g_last_width?g_last_width:640)/rw));
+-            dy=int(std::round(16.f*g_temporal.jy*(g_last_height?g_last_height:448)/rh));
++        if (g_temporal.ready && (flags & 512u) && setup[1] != setup[5] && !(c.zbuf >> 32 & 1u)) {
++            auto& depth = g_scene_depth[setup[1] / 32];
++            depth.bp = setup[5];
++            depth.psm = setup[6];
++            depth.bw = setup[2];
++            ++depth.count;
+         }
+ #endif
+-        if (!prim_setup::triangle(rec, box, v, ofx-dx, ofy-dy, samples, setup[10], setup[11], fst, iip)) return;
++        if (!prim_setup::triangle(rec, box, v, ofx, ofy, samples, setup[10], setup[11], fst, iip)) return;
+         minx = box[0];
+         miny = box[1];
+         maxx = box[2];
+@@ -5223,9 +5218,6 @@
+     ps2::hitch::enter_present_stage("submitting the picture (submit)");
+     post::g_present_texture = st.texture;
+     submit(target);
+-#if TK5_TEMPORAL
+-    if(g_temporal.ready)g_temporal.setJitter(g_field);
+-#endif
+     post::g_present_texture = nullptr;
+     if (log.on) log.lap(log.submit);
+     if (!post::g_presented_async) {  // else the submit thread presents it and releases the texture (post)
+--- a/runtime/src/gs/gpu/fsr31.hpp
++++ b/runtime/src/gs/gpu/fsr31.hpp
+@@ -4,7 +4,7 @@
+ namespace temporal {
+ using U = std::uint32_t;
+ inline WGPUStringView str(const char* s) { return {s, std::strlen(s)}; }
+-enum Resource { ColorA, ColorB, Depth, Flow, Mask, DilatedFlow, DilatedDepth, Reconstructed,
++enum Resource { SignalA, SignalB, InputColor, Depth, Flow, Mask, DilatedFlow, DilatedDepth, Reconstructed,
+     FarDepth, LumaA, LumaB, FrameInfo, Counter, Pyramid, Mip0, Mip1, Mip2, Mip3, Mip4, Mip5,
+     HalfDepth, Shade, Exposure, AccA, AccB, Masks, Locks, HistA, HistB, Instability,
+     UpA, UpB, Output, Constants, InputCfg, Scratch, LinearSampler, Resources };
+@@ -31,7 +31,7 @@
+     }
+     static U ceilDiv(U a,U b) {return (a+b-1)/b;}
+     static Resource swap(Resource r,bool odd) {
+-        if(odd) for(auto first:{ColorA,LumaA,AccA,HistA,UpA}){
++        if(odd) for(auto first:{SignalA,LumaA,AccA,HistA,UpA}){
+             if(r==first)return Resource(first+1);
+             if(r==first+1)return first;
+         }
+@@ -120,9 +120,9 @@
+         wgpuDevicePushErrorScope(dev,WGPUErrorFilter_Validation);
+         width=w;height=h;outW=ow;outH=oh;
+         const U hw=std::max(1u,w/2),hh=std::max(1u,h/2);
+-        for(auto r:{ColorA,ColorB,HistA,HistB})tex(r,WGPUTextureFormat_RGBA16Float,w,h);
++        for(auto r:{InputColor,HistA,HistB})tex(r,WGPUTextureFormat_RGBA16Float,w,h);
+         for(auto r:{UpA,UpB,Output})tex(r,WGPUTextureFormat_RGBA16Float,ow,oh);
+-        for(auto r:{LumaA,LumaB,FarDepth,Instability})tex(r,WGPUTextureFormat_R16Float,w,h);
++        for(auto r:{SignalA,SignalB,LumaA,LumaB,FarDepth,Instability})tex(r,WGPUTextureFormat_R16Float,w,h);
+         for(auto r:{Mask,AccA,AccB})tex(r,WGPUTextureFormat_R8Unorm,w,h);
+         for(auto r:{Depth,DilatedDepth})tex(r,WGPUTextureFormat_R32Float,w,h);
+         for(auto r:{Flow,DilatedFlow})tex(r,WGPUTextureFormat_RG16Float,w,h);
+@@ -140,22 +140,22 @@
+         slots[LinearSampler].sampler=wgpuDeviceCreateSampler(dev,&sd);
+         for(int i=0;i<2;i++){
+             auto bind=[&](Stage s,std::initializer_list<Binding> b){groups[i][s]=group(wgpuComputePipelineGetBindGroupLayout(pipelines[s],0),i,b);};
+-            bind(Unpack,{{0,InputCfg},{1,Scratch},{2,ColorA},{3,Depth}});
+-            bind(FlowStage,{{0,InputCfg},{4,ColorA},{5,ColorB},{6,Flow},{7,Mask}});
+-            bind(Prepare,{{0,Flow},{1,Depth},{2,ColorA},{3,DilatedFlow},{4,DilatedDepth},{5,Reconstructed},{6,FarDepth},{7,LumaA},{8,Constants}});
++            bind(Unpack,{{0,InputCfg},{1,Scratch},{2,InputColor},{3,Depth},{9,SignalA}});
++            bind(FlowStage,{{0,InputCfg},{4,SignalA},{5,SignalB},{6,Flow},{7,Mask}});
++            bind(Prepare,{{0,Flow},{1,Depth},{2,InputColor},{3,DilatedFlow},{4,DilatedDepth},{5,Reconstructed},{6,FarDepth},{7,LumaA},{8,Constants}});
+             bind(LumaPyramid,{{0,LumaA},{1,FarDepth},{2,Counter},{3,FrameInfo},{9,Mip5},{10,HalfDepth},{11,Constants}});
+             bind(ShadePyramid,{{0,LumaA},{1,LumaB},{2,DilatedFlow},{3,Exposure},{4,Counter},{5,Mip0},{6,Mip1},{7,Mip2},{8,Mip3},{9,Mip4},{10,Mip5},{11,Constants}});
+             bind(Shading,{{0,Pyramid},{1,Shade},{2,Constants},{4,LinearSampler}});
+             bind(Reactivity,{{0,Reconstructed},{1,DilatedFlow},{2,DilatedDepth},{3,Mask},{4,Mask},{5,AccB},{6,Shade},{7,LumaA},{8,Exposure},{9,Masks},{10,Locks},{11,AccA},{12,Constants},{14,LinearSampler}});
+             bind(Stability,{{0,Exposure},{1,Masks},{2,DilatedFlow},{4,HistB},{6,LumaA},{7,HistA},{8,Instability},{9,Constants},{11,LinearSampler}});
+-            bind(Accumulate,{{0,Exposure},{1,Masks},{2,DilatedFlow},{3,UpB},{5,HalfDepth},{7,Instability},{8,ColorA},{9,UpA},{10,Output},{11,Locks},{12,Constants},{14,LinearSampler}});
++            bind(Accumulate,{{0,Exposure},{1,Masks},{2,DilatedFlow},{3,UpB},{5,HalfDepth},{7,Instability},{8,InputColor},{9,UpA},{10,Output},{11,Locks},{12,Constants},{14,LinearSampler}});
+         }
+         showGroup=group(wgpuRenderPipelineGetBindGroupLayout(show,0),false,{{8,Output}});
+         const bool valid=popScope();const bool allocated=popScope();
+         if(!valid || !allocated){ready=false;releaseImages();std::fprintf(stderr,"[fsr31] disabled for this session\n");return;}
+         std::fprintf(stderr,"[fsr31] %s %ux%u -> %ux%u\n",ratio==1?"Native AA":"upscale",w,h,ow,oh);
+     }
+-    bool encode(WGPUCommandEncoder enc,WGPUBuffer scratch,U sw,U sh,U ow,U oh,U colorBase,U depthBase,U field,bool forceReset){
++    bool encode(WGPUCommandEncoder enc,WGPUBuffer scratch,U sw,U sh,U ow,U oh,U colorBase,U depthBase,U previousColorBase,U field,bool forceReset){
+         if(!ready || ow<64 || oh<64 || !sw || !sh)return false;
+         const U w=std::max(64u,U(std::round(ow/ratio))), h=std::max(64u,U(std::round(oh/ratio)));
+         // A window can be dragged to a larger display after the GS raster was allocated.
+@@ -173,6 +173,7 @@
+         }
+         const bool reset=forceReset || field!=lastField+1 || !frames;
+         if(reset)frames=0;
++        setJitter(frames);
+         const U dims[]={w,h,w,h,ow,oh,ow,oh,w,h,ow,oh};
+         // Match the std140 offsets of FsrConstants and SpdConstants in the SDK.
+         std::array<U,60> cb{};std::copy_n(dims,12,cb.begin());
+@@ -184,8 +185,8 @@
+         fl(26,tanY*aspect);fl(27,float(std::max(8u,U(8*ratio*ratio))));
+         fl(28,1.f/60);fl(29,1);fl(30,1);fl(31,float(frames));fl(32,1);fl(33,1);fl(34,1);fl(35,1.f/3);fl(36,-1.f/3);
+         cb[52]=6;cb[53]=ceilDiv(w,64)*ceilDiv(h,64);cb[56]=w;cb[57]=h;
+-        struct InputParams {U sw,sh,w,h,color,depth,reset,pad;float dx,dy,pad2,pad3;};
+-        InputParams inputs{sw,sh,w,h,colorBase,depthBase,U(reset),0,prevX-jx,prevY-jy,0,0};
++        struct InputParams {U sw,sh,w,h,color,depth,reset,previousColor;float jitterX,jitterY,pad2,pad3;};
++        InputParams inputs{sw,sh,w,h,colorBase,depthBase,U(reset),reset ? colorBase : previousColorBase,jx,jy,0,0};
+         wgpuQueueWriteBuffer(queue,slots[InputCfg].buffer,0,&inputs,sizeof inputs);
+         wgpuQueueWriteBuffer(queue,slots[Constants].buffer,0,cb.data(),sizeof cb);
+         wgpuCommandEncoderClearBuffer(enc,slots[Reconstructed].buffer,0,WGPU_WHOLE_SIZE);
+--- a/runtime/src/gs/gpu/fsr31.hpp
++++ b/runtime/src/gs/gpu/fsr31.hpp
+@@ -1,6 +1,8 @@
+ #pragma once
+ // Windows WebGPU host for the FidelityFX 3.1.4 Vulkan shader permutations in patches/fsr31.
+ // The two SPD reductions are limited to six levels, so tiles never synchronize through an image.
++extern "C" __declspec(dllimport) void *__stdcall GetModuleHandleW(const wchar_t *name);
++extern "C" __declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
+ namespace temporal {
+ using U = std::uint32_t;
+ inline WGPUStringView str(const char* s) { return {s, std::strlen(s)}; }
+@@ -19,6 +21,47 @@
+     WGPURenderPipeline show{};
+     U width{},height{},outW{},outH{}, frames{}, lastField{},lastTooLargeW{},lastTooLargeH{};
+     bool reportedHistory{};
++    void (*tag)(int){};
++    void (*stop41)(){};
++    bool (*start41)(const wchar_t*,unsigned,unsigned,unsigned,unsigned){};
++    bool (*healthy41)(){};
++    bool use41{};
++    WGPUComputePipeline nativePass{};
++    WGPUBindGroup nativeGroup{};
++    std::filesystem::path sdkFolder;
++    void init41() {
++        if(ps2::os::env("TK5_FSR41")!="1")return;
++        void* m=GetModuleHandleW(L"tekken_fsr41.dll");
++        if(!m){std::fprintf(stderr,"[fsr41] Vulkan layer unavailable; using FSR 3.1\n");return;}
++        tag=reinterpret_cast<decltype(tag)>(GetProcAddress(m,"tk5Tag"));
++        stop41=reinterpret_cast<decltype(stop41)>(GetProcAddress(m,"tk5Stop"));
++        start41=reinterpret_cast<decltype(start41)>(GetProcAddress(m,"tk5Start"));
++        healthy41=reinterpret_cast<decltype(healthy41)>(GetProcAddress(m,"tk5Healthy"));
++        if(!tag || !stop41 || !start41 || !healthy41){tag=nullptr;return;}
++        sdkFolder=folder.parent_path()/"fsr41";
++        // The pass declares every external resource to WebGPU for layout transitions
++        // and ordering. The private Vulkan layer records the SDK dispatch in its place.
++        constexpr auto src=R"(
++@group(0) @binding(0) var color:texture_2d<f32>;
++@group(0) @binding(1) var depth:texture_2d<f32>;
++@group(0) @binding(2) var motion:texture_2d<f32>;
++@group(0) @binding(3) var reactive:texture_2d<f32>;
++@group(0) @binding(4) var outImage:texture_storage_2d<rgba16float,write>;
++@compute @workgroup_size(8,8) fn upscale(@builtin(global_invocation_id) i:vec3<u32>){
++    if(i.z!=0 || any(i.xy>=textureDimensions(outImage))){return;}
++    let p=vec2<i32>(i.xy*textureDimensions(color)/textureDimensions(outImage));
++    let c=textureLoad(color,p,0);
++    let a=textureLoad(depth,p,0).x+textureLoad(motion,p,0).x+textureLoad(reactive,p,0).x;
++    textureStore(outImage,i.xy,vec4<f32>(c.rgb,clamp(a,0.0,1.0)));
++})";
++        WGPUShaderSourceWGSL wg=WGPU_SHADER_SOURCE_WGSL_INIT;wg.code=str(src);
++        WGPUShaderModuleDescriptor md=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;md.nextInChain=&wg.chain;
++        auto module=wgpuDeviceCreateShaderModule(dev,&md);
++        WGPUComputePipelineDescriptor pd=WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
++        pd.compute.module=module;pd.compute.entryPoint=str("upscale");
++        tag(5);nativePass=wgpuDeviceCreateComputePipeline(dev,&pd);tag(-1);
++        wgpuShaderModuleRelease(module);
++    }
+     float ratio{}, jx{}, jy{}, prevX{}, prevY{};
+     bool ready{};
+     std::filesystem::path folder;
+@@ -52,6 +95,8 @@
+         return status.ok;
+     }
+     void releaseImages() {
++        if(tag){stop41();use41=false;}
++        if(nativeGroup){wgpuBindGroupRelease(nativeGroup);nativeGroup=nullptr;}
+         for(auto& pair:groups) for(auto& g:pair) if(g){wgpuBindGroupRelease(g);g=nullptr;}
+         if(showGroup){wgpuBindGroupRelease(showGroup);showGroup=nullptr;}
+         for(int i=0;i<Resources;i++){
+@@ -68,7 +113,11 @@
+         WGPUTextureDescriptor d=WGPU_TEXTURE_DESCRIPTOR_INIT;
+         d.size={w,h,1};d.dimension=WGPUTextureDimension_2D;d.format=f;
+         d.mipLevelCount=levels;d.sampleCount=1;d.usage=WGPUTextureUsage_TextureBinding|WGPUTextureUsage_StorageBinding|WGPUTextureUsage_CopyDst;
+-        auto& s=slots[r];s.texture=wgpuDeviceCreateTexture(dev,&d);s.view=wgpuTextureCreateView(s.texture,nullptr);
++        const int image=r==InputColor?0:r==Depth?1:r==Flow?2:r==Mask?3:r==Output?4:-1;
++        if(tag)tag(image);
++        auto& s=slots[r];s.texture=wgpuDeviceCreateTexture(dev,&d);
++        if(tag)tag(-1);
++        s.view=wgpuTextureCreateView(s.texture,nullptr);
+     }
+     void buf(Resource r,std::uint64_t bytes,WGPUBufferUsage use){
+         WGPUBufferDescriptor b=WGPU_BUFFER_DESCRIPTOR_INIT;b.size=bytes;b.usage=use|WGPUBufferUsage_CopyDst;
+@@ -92,6 +141,7 @@
+         WGPUShaderSourceWGSL wg=WGPU_SHADER_SOURCE_WGSL_INIT;wg.code={text.data(),text.size()};
+         WGPUShaderModuleDescriptor md=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;md.nextInChain=&wg.chain;
+         wgpuDevicePushErrorScope(dev,WGPUErrorFilter_Validation);
++        init41();
+         auto local=wgpuDeviceCreateShaderModule(dev,&md);
+         const char* files[Stages]={"unpack","flow","prepare_inputs","luma_pyramid","shading_change_pyramid","shading_change","prepare_reactivity","luma_instability","accumulate"};
+         for(int i=0;i<Stages;i++){
+@@ -151,9 +201,32 @@
+             bind(Accumulate,{{0,Exposure},{1,Masks},{2,DilatedFlow},{3,UpB},{5,HalfDepth},{7,Instability},{8,InputColor},{9,UpA},{10,Output},{11,Locks},{12,Constants},{14,LinearSampler}});
+         }
+         showGroup=group(wgpuRenderPipelineGetBindGroupLayout(show,0),false,{{8,Output}});
++        if(nativePass){
++            nativeGroup=group(wgpuComputePipelineGetBindGroupLayout(nativePass,0),false,
++                {{0,InputColor},{1,Depth},{2,Flow},{3,Mask},{4,Output}});
++        }
+         const bool valid=popScope();const bool allocated=popScope();
+         if(!valid || !allocated){ready=false;releaseImages();std::fprintf(stderr,"[fsr31] disabled for this session\n");return;}
+-        std::fprintf(stderr,"[fsr31] %s %ux%u -> %ux%u\n",ratio==1?"Native AA":"upscale",w,h,ow,oh);
++        if(nativeGroup){use41=start41(sdkFolder.c_str(),w,h,ow,oh);if(!use41)std::fprintf(stderr,"[fsr41] compatible provider unavailable; using FSR 3.1\n");}
++        if(use41){
++            // Some drivers finish compiling ML shaders on the first dispatch.
++            auto enc=wgpuDeviceCreateCommandEncoder(dev,nullptr);
++            encode41(enc,ow,oh,200);
++            auto cb=wgpuCommandEncoderFinish(enc,nullptr);
++            wgpuQueueSubmit(queue,1,&cb);
++            wgpuDevicePoll(dev,true,nullptr);
++            wgpuCommandBufferRelease(cb);wgpuCommandEncoderRelease(enc);
++            use41=healthy41();
++        }
++        std::fprintf(stderr,"[%s] %s %ux%u -> %ux%u\n",use41?"fsr41":"fsr31",ratio==1?"Native AA":"upscale",w,h,ow,oh);
++    }
++    void encode41(WGPUCommandEncoder enc,U w,U h,U phase){
++        WGPUComputePassDescriptor desc=WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
++        auto pass=wgpuCommandEncoderBeginComputePass(enc,&desc);
++        wgpuComputePassEncoderSetPipeline(pass,nativePass);
++        wgpuComputePassEncoderSetBindGroup(pass,0,nativeGroup,0,nullptr);
++        wgpuComputePassEncoderDispatchWorkgroups(pass,ceilDiv(w,8),ceilDiv(h,8),phase);
++        wgpuComputePassEncoderEnd(pass);wgpuComputePassEncoderRelease(pass);
+     }
+     bool encode(WGPUCommandEncoder enc,WGPUBuffer scratch,U sw,U sh,U ow,U oh,U colorBase,U depthBase,U previousColorBase,U field,bool forceReset){
+         if(!ready || ow<64 || oh<64 || !sw || !sh)return false;
+@@ -171,6 +244,7 @@
+             resize(w,h,ow,oh,scratch);
+             if(!ready)return false;
+         }
++        if(use41 && !healthy41()){use41=false;forceReset=true;std::fprintf(stderr,"[fsr41] returning to FSR 3.1 after dispatch error\n");}
+         const bool reset=forceReset || field!=lastField+1 || !frames;
+         if(reset)frames=0;
+         setJitter(frames);
+@@ -191,7 +265,7 @@
+         wgpuQueueWriteBuffer(queue,slots[Constants].buffer,0,cb.data(),sizeof cb);
+         wgpuCommandEncoderClearBuffer(enc,slots[Reconstructed].buffer,0,WGPU_WHOLE_SIZE);
+         wgpuCommandEncoderClearBuffer(enc,slots[Counter].buffer,0,WGPU_WHOLE_SIZE);
+-        for(int s=0;s<Stages;s++){
++        for(int s=0;s<(use41?Prepare:Stages);s++){
+             U x=w,y=h,block=8;
+             if(s==FlowStage)block=32;
+             if(s==LumaPyramid || s==ShadePyramid)block=64;
+@@ -204,9 +278,13 @@
+             wgpuComputePassEncoderDispatchWorkgroups(pass,ceilDiv(x,block),ceilDiv(y,block),1);
+             wgpuComputePassEncoderEnd(pass);wgpuComputePassEncoderRelease(pass);
+         }
++        if(use41){
++            const U phase=1+frames%std::max(8u,U(8*ratio*ratio));
++            encode41(enc,ow,oh,2*phase-(reset?0:1));
++        }
+         prevX=jx;prevY=jy;lastField=field;++frames;
+         if(frames==16 && !reportedHistory){
+-            std::fprintf(stderr,"[fsr31] temporal history active for 16 consecutive game frames\n");
++            std::fprintf(stderr,"[%s] temporal history active for 16 consecutive game frames\n",use41?"fsr41":"fsr31");
+             reportedHistory=true;
+         }
+         return true;
+--- a/runtime/include/ps2/video.hpp
++++ b/runtime/include/ps2/video.hpp
+@@ -1,7 +1,18 @@
+ #pragma once
+ #include <cstdint>
++#include <string>
++#include <utility>
+ 
+ namespace ps2 {
++inline std::pair<unsigned,unsigned> fsr_output_size(const std::string& setting, bool wide, unsigned w, unsigned h) {
++    unsigned height = 0;
++    if (setting == "720") height = 720;
++    else if (setting == "1080") height = 1080;
++    else if (setting == "1440") height = 1440;
++    else if (setting == "2160") height = 2160;
++    if (!height) return {w,h};
++    return {wide ? height * 16 / 9 : height * 4 / 3, height};
++}
+ // Display-only options, independent of emulated GS state and save states.
+ // bit 0: edge antialiasing.
+ // bit 2: sharp enlargement (cubic plus light contrast-adaptive sharpening), the other two bits are not used with it.
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -890,6 +890,9 @@
+         v.look = keymap::look_name(g_look);
+         v.fight_fov_step = g_keys.fight_fov_step;
+         v.scale_now = g_scale_now;
++#if defined(_WIN32) && defined(PS2_GPU)
++        if (g_gpu_present) v.resolution = ps2::gs::gpu::current_resolution();
++#endif
+         v.scale_next = g_scale_next;
+         v.scale_locked = g_scale_locked;
+         v.sharp_now = g_sharp_now;
+@@ -1866,7 +1869,9 @@
+         int width=0,height=0;
+         SDL_GetWindowSizeInPixels(g_window,&width,&height);
+         const float aspect=ps2::g_options.widescreen?16.f/9:4.f/3;
+-        const float viewport=std::min(float(width),height*aspect);
++        const auto target = ps2::fsr_output_size(ps2::os::env("TK5_FSR_OUTPUT_HEIGHT"),ps2::g_options.widescreen,
++            unsigned(std::round(std::min(float(width),height*aspect))),unsigned(std::round(std::min(float(height),width/aspect))));
++        const float viewport=float(target.first);
+         const float ratio=temporalPreset=="native"?1.f:temporalPreset=="quality"?1.5f:temporalPreset=="balanced"?1.7f:temporalPreset=="ultra"?3.f:2.f;
+         if(width>0 && height>0){
+             g_scale_locked=true;
+--- a/host/quickmenu.hpp
++++ b/host/quickmenu.hpp
+@@ -23,6 +23,7 @@
+ struct Values {
+     std::string look;       // "Sharp + smooth edges"
+     int fight_fov_step = 0;
++    std::string resolution;
+     int scale_now = 1;      // the inner resolution the game runs at
+     int scale_next = 1;     // the one written in keys.ini for the next start
+     bool scale_locked = false;  // PS2_SCALE is set: keys.ini does not count
+--- a/host/quickmenu.cpp
++++ b/host/quickmenu.cpp
+@@ -150,6 +150,7 @@
+     case Command::look: return "Picture look:  < " + v.look + " >";
+     case Command::scale: {
+         const std::string now = std::to_string(v.scale_now) + "x";
++        if (v.scale_locked && !v.resolution.empty()) return v.resolution;
+         if (v.scale_locked) return "Resolution: " + now + " (set by PS2_SCALE)";
+         return "Resolution:  < " + std::to_string(v.scale_next) + "x >" + (v.scale_next != v.scale_now ? "  at the next start" : "");
+     }
+--- a/runtime/src/gs/gpu/gpu.hpp
++++ b/runtime/src/gs/gpu/gpu.hpp
+@@ -4,6 +4,7 @@
+ 
+ #include <cstdint>
+ #include <vector>
++#include <string>
+ 
+ namespace ps2::gs::gpu {
+ 
+@@ -52,6 +53,9 @@
+ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
+ bool attach_surface(const SurfaceTarget &target);
+ void resize_surface(std::uint32_t width, std::uint32_t height);
++#if defined(_WIN32)
++std::string current_resolution();
++#endif
+ bool has_surface();
+ bool present(const DisplaySource &src);
+ double busy_ms();
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -78,6 +78,11 @@
+ Mode g_mode = Mode::off;
+ #if TK5_TEMPORAL
+ temporal::Fsr g_temporal;
++bool g_showing_temporal = false;
++auto temporal_target(unsigned width,unsigned height) {
++    static const std::string setting = os::env("TK5_FSR_OUTPUT_HEIGHT");
++    return ps2::fsr_output_size(setting,g_options.widescreen,width,height);
++}
+ bool g_temporal_supported=false;
+ struct SceneDepth { unsigned bp{},psm{},bw{},count{}; };
+ std::array<SceneDepth,512> g_scene_depth{};
+@@ -2806,10 +2811,12 @@
+         bool temporalFrame=false;
+ #if TK5_TEMPORAL
+         if(g_temporal.ready && g_frame_depth.count){
+-            if(g_temporal.lastField==g_field && g_temporal.frames)temporalFrame=true; // paused overlay redraw
+-            else temporalFrame=g_temporal.encode(enc,g_scratch,g_last_width*g_scale,g_last_height*g_scale,width,height,
++            const auto target = temporal_target(width,height);
++            if(g_temporal.lastField==g_field && g_temporal.frames && g_temporal.outW==target.first && g_temporal.outH==target.second)temporalFrame=true; // paused overlay redraw
++            else temporalFrame=g_temporal.encode(enc,g_scratch,g_last_width*g_scale,g_last_height*g_scale,target.first,target.second,
+                 field_base(g_field-1),g_depth_base,post::g_blit[4] ? field_base(g_field) : field_base(g_field-1),g_field,g_scene_cut);
+         }
++        g_showing_temporal = temporalFrame;
+ #endif
+         if (fsr && !temporalFrame) {
+             color.view = g_fsr.view;
+@@ -5019,9 +5026,10 @@
+             prepare_fsr_target(width, height);
+ #if TK5_TEMPORAL
+         if (g_temporal.ready && width >= 64 && height >= 64) {
+-            const auto render_width = std::max(64u, unsigned(std::round(width / g_temporal.ratio)));
+-            const auto render_height = std::max(64u, unsigned(std::round(height / g_temporal.ratio)));
+-            g_temporal.resize(render_width, render_height, width, height, g_scratch);
++            const auto size = temporal_target(width,height);
++            const auto render_width = std::max(64u, unsigned(std::round(size.first / g_temporal.ratio)));
++            const auto render_height = std::max(64u, unsigned(std::round(size.second / g_temporal.ratio)));
++            g_temporal.resize(render_width, render_height, size.first, size.second, g_scratch);
+         }
+ #endif
+     }
+@@ -5036,6 +5044,15 @@
+     configure_surface();
+ }
+ 
++#if TK5_TEMPORAL
++std::string current_resolution() {
++    const auto size = [](unsigned w,unsigned h){return std::to_string(w)+"x"+std::to_string(h);};
++    if (g_showing_temporal) return std::string(g_temporal.use41 ? "FSR 4.1: " : "FSR 3.1: ")+
++        size(g_temporal.width,g_temporal.height)+" > "+size(g_temporal.outW,g_temporal.outH);
++    if (!g_last_width || !g_last_height) return {};
++    return "Resolution: "+size(g_last_width*g_scale,g_last_height*g_scale)+" ("+std::to_string(g_scale)+"x)";
++}
++#endif
+ bool has_surface() { return g_surface != nullptr; }
+ 
+ // PS2_PRESENT_LOG=1: once a second, where the window thread spent its time handing pictures to the screen (milliseconds per picture).
+--- a/runtime/src/gs/gpu/fsr31.hpp
++++ b/runtime/src/gs/gpu/fsr31.hpp
+@@ -200,7 +200,7 @@
+             bind(Stability,{{0,Exposure},{1,Masks},{2,DilatedFlow},{4,HistB},{6,LumaA},{7,HistA},{8,Instability},{9,Constants},{11,LinearSampler}});
+             bind(Accumulate,{{0,Exposure},{1,Masks},{2,DilatedFlow},{3,UpB},{5,HalfDepth},{7,Instability},{8,InputColor},{9,UpA},{10,Output},{11,Locks},{12,Constants},{14,LinearSampler}});
+         }
+-        showGroup=group(wgpuRenderPipelineGetBindGroupLayout(show,0),false,{{8,Output}});
++        showGroup=group(wgpuRenderPipelineGetBindGroupLayout(show,0),false,{{8,Output},{10,LinearSampler}});
+         if(nativePass){
+             nativeGroup=group(wgpuComputePipelineGetBindGroupLayout(nativePass,0),false,
+                 {{0,InputColor},{1,Depth},{2,Flow},{3,Mask},{4,Output}});
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -54,6 +54,7 @@
+ #include "ps2/video.hpp"
+ #include "stretch.hpp"
+ #ifdef PS2_GPU
++#include "../runtime/src/gs/gpu/gpu.hpp"
+ #include "../runtime/src/gs/gpu/overlay.hpp"  // the quick menu's panel in the WebGPU present pass
+ #endif
+ 
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -5041,6 +5041,10 @@
+     if (!g_surface || (width == g_surface_width && height == g_surface_height)) return;
+     g_surface_width = width;
+     g_surface_height = height;
++#if TK5_TEMPORAL
++    if (g_temporal.ready)
++        std::fprintf(stderr,"[video] presentation surface resized to %ux%u\n",width,height);
++#endif
+     configure_surface();
+ }
+ 
+--- a/runtime/src/gs/gpu/fsr31.hpp
++++ b/runtime/src/gs/gpu/fsr31.hpp
+@@ -262,9 +262,11 @@
+         struct InputParams {U sw,sh,w,h,color,depth,reset,previousColor;float jitterX,jitterY,pad2,pad3;};
+         InputParams inputs{sw,sh,w,h,colorBase,depthBase,U(reset),reset ? colorBase : previousColorBase,jx,jy,0,0};
+         wgpuQueueWriteBuffer(queue,slots[InputCfg].buffer,0,&inputs,sizeof inputs);
+-        wgpuQueueWriteBuffer(queue,slots[Constants].buffer,0,cb.data(),sizeof cb);
+-        wgpuCommandEncoderClearBuffer(enc,slots[Reconstructed].buffer,0,WGPU_WHOLE_SIZE);
+-        wgpuCommandEncoderClearBuffer(enc,slots[Counter].buffer,0,WGPU_WHOLE_SIZE);
++        if(!use41){
++            wgpuQueueWriteBuffer(queue,slots[Constants].buffer,0,cb.data(),sizeof cb);
++            wgpuCommandEncoderClearBuffer(enc,slots[Reconstructed].buffer,0,WGPU_WHOLE_SIZE);
++            wgpuCommandEncoderClearBuffer(enc,slots[Counter].buffer,0,WGPU_WHOLE_SIZE);
++        }
+         for(int s=0;s<(use41?Prepare:Stages);s++){
+             U x=w,y=h,block=8;
+             if(s==FlowStage)block=32;
+--- a/runtime/src/gs/gpu/fsr31.hpp
++++ b/runtime/src/gs/gpu/fsr31.hpp
+@@ -164,18 +164,16 @@
+         show=wgpuDeviceCreateRenderPipeline(dev,&rd);wgpuShaderModuleRelease(local);
+         ready=popScope();return ready;
+     }
+-    void resize(U w,U h,U ow,U oh,WGPUBuffer scratch) {
+-        releaseImages();
++    bool prepare31(U w,U h,U ow,U oh) {
+         wgpuDevicePushErrorScope(dev,WGPUErrorFilter_OutOfMemory);
+         wgpuDevicePushErrorScope(dev,WGPUErrorFilter_Validation);
+-        width=w;height=h;outW=ow;outH=oh;
+         const U hw=std::max(1u,w/2),hh=std::max(1u,h/2);
+-        for(auto r:{InputColor,HistA,HistB})tex(r,WGPUTextureFormat_RGBA16Float,w,h);
+-        for(auto r:{UpA,UpB,Output})tex(r,WGPUTextureFormat_RGBA16Float,ow,oh);
+-        for(auto r:{SignalA,SignalB,LumaA,LumaB,FarDepth,Instability})tex(r,WGPUTextureFormat_R16Float,w,h);
+-        for(auto r:{Mask,AccA,AccB})tex(r,WGPUTextureFormat_R8Unorm,w,h);
+-        for(auto r:{Depth,DilatedDepth})tex(r,WGPUTextureFormat_R32Float,w,h);
+-        for(auto r:{Flow,DilatedFlow})tex(r,WGPUTextureFormat_RG16Float,w,h);
++        for(auto r:{HistA,HistB})tex(r,WGPUTextureFormat_RGBA16Float,w,h);
++        for(auto r:{UpA,UpB})tex(r,WGPUTextureFormat_RGBA16Float,ow,oh);
++        for(auto r:{LumaA,LumaB,FarDepth,Instability})tex(r,WGPUTextureFormat_R16Float,w,h);
++        for(auto r:{AccA,AccB})tex(r,WGPUTextureFormat_R8Unorm,w,h);
++        tex(DilatedDepth,WGPUTextureFormat_R32Float,w,h);
++        tex(DilatedFlow,WGPUTextureFormat_RG16Float,w,h);
+         tex(Masks,WGPUTextureFormat_RGBA8Unorm,w,h);tex(Locks,WGPUTextureFormat_R8Unorm,ow,oh);
+         tex(Shade,WGPUTextureFormat_R8Unorm,hw,hh);tex(HalfDepth,WGPUTextureFormat_R16Float,hw,hh);
+         tex(FrameInfo,WGPUTextureFormat_RGBA32Float,1,1);tex(Exposure,WGPUTextureFormat_RG32Float,1,1);
+@@ -185,13 +183,9 @@
+             slots[Mip0+i].view=wgpuTextureCreateView(slots[Pyramid].texture,&vd);
+         }
+         buf(Reconstructed,4ull*w*h,WGPUBufferUsage_Storage);buf(Counter,4,WGPUBufferUsage_Storage);
+-        buf(Constants,240,WGPUBufferUsage_Uniform);buf(InputCfg,48,WGPUBufferUsage_Uniform);slots[Scratch].buffer=scratch;
+-        WGPUSamplerDescriptor sd=WGPU_SAMPLER_DESCRIPTOR_INIT;sd.magFilter=sd.minFilter=WGPUFilterMode_Linear;sd.mipmapFilter=WGPUMipmapFilterMode_Linear;
+-        slots[LinearSampler].sampler=wgpuDeviceCreateSampler(dev,&sd);
+-        for(int i=0;i<2;i++){
++        buf(Constants,240,WGPUBufferUsage_Uniform);
++        for(int i=0;i<2;++i){
+             auto bind=[&](Stage s,std::initializer_list<Binding> b){groups[i][s]=group(wgpuComputePipelineGetBindGroupLayout(pipelines[s],0),i,b);};
+-            bind(Unpack,{{0,InputCfg},{1,Scratch},{2,InputColor},{3,Depth},{9,SignalA}});
+-            bind(FlowStage,{{0,InputCfg},{4,SignalA},{5,SignalB},{6,Flow},{7,Mask}});
+             bind(Prepare,{{0,Flow},{1,Depth},{2,InputColor},{3,DilatedFlow},{4,DilatedDepth},{5,Reconstructed},{6,FarDepth},{7,LumaA},{8,Constants}});
+             bind(LumaPyramid,{{0,LumaA},{1,FarDepth},{2,Counter},{3,FrameInfo},{9,Mip5},{10,HalfDepth},{11,Constants}});
+             bind(ShadePyramid,{{0,LumaA},{1,LumaB},{2,DilatedFlow},{3,Exposure},{4,Counter},{5,Mip0},{6,Mip1},{7,Mip2},{8,Mip3},{9,Mip4},{10,Mip5},{11,Constants}});
+@@ -199,6 +193,28 @@
+             bind(Reactivity,{{0,Reconstructed},{1,DilatedFlow},{2,DilatedDepth},{3,Mask},{4,Mask},{5,AccB},{6,Shade},{7,LumaA},{8,Exposure},{9,Masks},{10,Locks},{11,AccA},{12,Constants},{14,LinearSampler}});
+             bind(Stability,{{0,Exposure},{1,Masks},{2,DilatedFlow},{4,HistB},{6,LumaA},{7,HistA},{8,Instability},{9,Constants},{11,LinearSampler}});
+             bind(Accumulate,{{0,Exposure},{1,Masks},{2,DilatedFlow},{3,UpB},{5,HalfDepth},{7,Instability},{8,InputColor},{9,UpA},{10,Output},{11,Locks},{12,Constants},{14,LinearSampler}});
++        }
++        const bool valid=popScope();
++        return popScope() && valid;
++    }
++    void resize(U w,U h,U ow,U oh,WGPUBuffer scratch) {
++        releaseImages();
++        wgpuDevicePushErrorScope(dev,WGPUErrorFilter_OutOfMemory);
++        wgpuDevicePushErrorScope(dev,WGPUErrorFilter_Validation);
++        width=w;height=h;outW=ow;outH=oh;
++        tex(InputColor,WGPUTextureFormat_RGBA16Float,w,h);
++        tex(Output,WGPUTextureFormat_RGBA16Float,ow,oh);
++        for(auto r:{SignalA,SignalB})tex(r,WGPUTextureFormat_R16Float,w,h);
++        tex(Mask,WGPUTextureFormat_R8Unorm,w,h);
++        tex(Depth,WGPUTextureFormat_R32Float,w,h);
++        tex(Flow,WGPUTextureFormat_RG16Float,w,h);
++        buf(InputCfg,48,WGPUBufferUsage_Uniform);slots[Scratch].buffer=scratch;
++        WGPUSamplerDescriptor sd=WGPU_SAMPLER_DESCRIPTOR_INIT;sd.magFilter=sd.minFilter=WGPUFilterMode_Linear;sd.mipmapFilter=WGPUMipmapFilterMode_Linear;
++        slots[LinearSampler].sampler=wgpuDeviceCreateSampler(dev,&sd);
++        for(int i=0;i<2;i++){
++            auto bind=[&](Stage s,std::initializer_list<Binding> b){groups[i][s]=group(wgpuComputePipelineGetBindGroupLayout(pipelines[s],0),i,b);};
++            bind(Unpack,{{0,InputCfg},{1,Scratch},{2,InputColor},{3,Depth},{9,SignalA}});
++            bind(FlowStage,{{0,InputCfg},{4,SignalA},{5,SignalB},{6,Flow},{7,Mask}});
+         }
+         showGroup=group(wgpuRenderPipelineGetBindGroupLayout(show,0),false,{{8,Output},{10,LinearSampler}});
+         if(nativePass){
+@@ -218,6 +234,7 @@
+             wgpuCommandBufferRelease(cb);wgpuCommandEncoderRelease(enc);
+             use41=healthy41();
+         }
++        if(!use41 && !prepare31(w,h,ow,oh)){ready=false;releaseImages();return;}
+         std::fprintf(stderr,"[%s] %s %ux%u -> %ux%u\n",use41?"fsr41":"fsr31",ratio==1?"Native AA":"upscale",w,h,ow,oh);
+     }
+     void encode41(WGPUCommandEncoder enc,U w,U h,U phase){
+@@ -244,7 +261,7 @@
+             resize(w,h,ow,oh,scratch);
+             if(!ready)return false;
+         }
+-        if(use41 && !healthy41()){use41=false;forceReset=true;std::fprintf(stderr,"[fsr41] returning to FSR 3.1 after dispatch error\n");}
++        if(use41 && !healthy41()){stop41();use41=false;forceReset=true;if(!prepare31(w,h,ow,oh)){ready=false;releaseImages();return false;}std::fprintf(stderr,"[fsr41] returning to FSR 3.1 after dispatch error\n");}
+         const bool reset=forceReset || field!=lastField+1 || !frames;
+         if(reset)frames=0;
+         setJitter(frames);

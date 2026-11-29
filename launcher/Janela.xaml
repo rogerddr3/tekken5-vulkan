@@ -42,20 +42,36 @@
    <TextBlock Name="PatchName" TextWrapping="Wrap" Margin="0,18,0,12"/>
    <StackPanel Orientation="Horizontal"><Button Name="ChoosePatch" Content="Escolher patch…" Margin="0,0,8,0"/><Button Name="DisablePatch" Content="Desativar"/></StackPanel>
   </StackPanel>
-  <StackPanel Name="VideoPage" Grid.Row="1" Margin="34,25" Visibility="Collapsed">
-   <TextBlock Text="Gráficos" FontSize="30" FontFamily="Impact" FontStyle="Italic"/><TextBlock Text="Vulkan" Foreground="#E9C586" Margin="0,6,0,20"/>
-   <TextBlock Text="Exibição" Margin="0,0,0,6"/><ComboBox Name="Display" HorizontalAlignment="Left" Width="235"/>
-   <TextBlock Text="Proporção da tela" Margin="0,12,0,6"/><ComboBox Name="Aspect" AutomationProperties.Name="Proporção da tela" HorizontalAlignment="Left" Width="235"/>
-    <TextBlock Text="Resolução interna nas lutas" Margin="0,18,0,6"/><ComboBox Name="Scale" AutomationProperties.Name="Resolução interna nas lutas" HorizontalAlignment="Left" Width="410"/>
-    <CheckBox Name="WideCamera" Content="C&#226;mera ampliada em 16:9" Foreground="White" Margin="0,12,0,0"/>
-    <CheckBox Name="VSync" Content="Sincronização vertical (VSync)" Foreground="White" Margin="0,16,0,0"/>
-   <TextBlock Text="As alterações entram em vigor na próxima abertura do jogo." Foreground="#E0C9C2" Margin="0,16,0,0"/>
-  </StackPanel>
+  <ScrollViewer Name="VideoPage" Grid.Row="1" Margin="34,18,22,12" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+   <StackPanel HorizontalAlignment="Left" Width="622">
+    <TextBlock Text="Gráficos" FontSize="30" FontFamily="Impact" FontStyle="Italic" Margin="0,0,0,18"/>
+    <Grid>
+     <Grid.ColumnDefinitions><ColumnDefinition Width="294"/><ColumnDefinition Width="22"/><ColumnDefinition Width="294"/></Grid.ColumnDefinitions>
+     <StackPanel><TextBlock Text="Exibição" Margin="0,0,0,6"/><ComboBox Name="Display" AutomationProperties.Name="Exibição"/></StackPanel>
+     <StackPanel Grid.Column="2"><TextBlock Text="Proporção da tela" Margin="0,0,0,6"/><ComboBox Name="Aspect" AutomationProperties.Name="Proporção da tela"/></StackPanel>
+    </Grid>
+    <StackPanel Name="OutputField" Width="294" HorizontalAlignment="Left" Margin="0,14,0,0">
+     <TextBlock Text="Resolução de saída do FSR" Margin="0,0,0,6"/>
+     <ComboBox Name="Output" AutomationProperties.Name="Resolução de saída do FSR"/>
+    </StackPanel>
+    <Grid Margin="0,14,0,0">
+     <Grid.ColumnDefinitions><ColumnDefinition Width="294"/><ColumnDefinition Width="22"/><ColumnDefinition Width="294"/></Grid.ColumnDefinitions>
+     <StackPanel><TextBlock Text="Ampliação de imagem" Margin="0,0,0,6"/><ComboBox Name="Upscale" AutomationProperties.Name="Ampliação de imagem"/></StackPanel>
+     <StackPanel Name="ScaleField" Grid.Column="2"><TextBlock Name="ScaleLabel" Margin="0,0,0,6"/><ComboBox Name="Scale"/></StackPanel>
+    </Grid>
+    <TextBlock Name="VideoDetail" Foreground="#E0C9C2" TextWrapping="Wrap" Margin="0,8,0,16"/>
+    <CheckBox Name="VSync" Content="Sincronização vertical (VSync)" Foreground="White"/>
+    <Expander Header="Opções avançadas" Foreground="White" Margin="0,14,0,0">
+     <CheckBox Name="FastCopy" Content="Usar filtro rápido de efeitos em 3× ou superior" Foreground="White" Margin="20,8,0,4"/>
+    </Expander>
+    <TextBlock Text="As alterações entram em vigor na próxima abertura do jogo." Foreground="#E0C9C2" Margin="0,16,0,0"/>
+   </StackPanel>
+  </ScrollViewer>
   <StackPanel Name="Settings" Grid.Row="1" Margin="34,25" Visibility="Collapsed">
    <TextBlock Text="Configurações" FontSize="30" FontFamily="Impact" FontStyle="Italic"/>
    <TextBlock Text="Disco americano · SLUS-21059 · v1.00" FontWeight="SemiBold" Margin="0,22,0,6"/>
    <TextBlock Name="Disc" TextWrapping="Wrap" Margin="0,4,0,12"/><Button Name="Choose" HorizontalAlignment="Left" Content="Escolher ISO…"/>
-   <TextBlock Text="Durante a luta, F1 abre o menu de controles." Foreground="#E0C9C2" Margin="0,20,0,0"/>
+   <TextBlock Text="Durante o jogo, aperte o botão Xbox (Guide) do controle para abrir o menu extra." Foreground="#E0C9C2" Margin="0,20,0,0"/>
   </StackPanel>
   <Popup Name="ReleasePopup" Placement="Bottom" PlacementTarget="{Binding ElementName=ReleaseButton}" StaysOpen="False" AllowsTransparency="True" VerticalOffset="5">
    <Border Width="296" Padding="14" CornerRadius="5" BorderBrush="#8C4A42" BorderThickness="1" Background="#241518">

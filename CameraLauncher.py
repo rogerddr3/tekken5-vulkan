@@ -1,4 +1,4 @@
-"""Mod de camera para Tekken 5 Recomp v0.1.4, SLUS-21059 v1.00."""
+"""Mod de camera para Tekken 5 Recomp SLUS-21059 v1.00."""
 import argparse
 import os
 from pathlib import Path
@@ -23,7 +23,9 @@ original = b"c.r[1].sd[0] = static_cast<std::int32_t>(0x3F800000u);"
 modified = b"c.r[1].sd[0] = ld8(0x003E453Bu) == 1u ? 0x3F400000u : 0x3F800000u;"
 legacy = modified
 modified = b'{ static const bool enabled = []{ const char* value = std::getenv("TK5_WIDE_CAMERA"); return !value || value[0] != \'0\'; }(); c.r[1].sd[0] = enabled && ld8(0x003E453Bu) == 1u ? 0x3F400000u : 0x3F800000u; }'
-body = body.replace(legacy, modified)
+previous = modified
+modified = b"c.r[1].sd[0] = fight_fov::projection(ld8(0x003E453Bu) == 1u);"
+body = body.replace(legacy, modified).replace(previous, modified)
 if body.count(original) + body.count(modified) != 1:
     raise SystemExit("Rotina de projecao incompativel.")
 for register in (2, 5):
@@ -37,13 +39,13 @@ result = source[:start] + body + source[end:]
 cmake = args.root / "ferramentas/cmake/bin/cmake.exe"
 if not args.source_only and not (cmake.is_file() and (build / "build.ninja").is_file()):
     raise SystemExit("Prepare o jogo no launcher primeiro.")
-if not args.remover and b"#include <cstdlib>" not in result:
-    result = b"#include <cstdlib>\n" + result
+if not args.remover and b'#include "ps2/fight_fov.hpp"' not in result:
+    result = b'#include "ps2/fight_fov.hpp"\n' + result
 if result != source:
     with tempfile.NamedTemporaryFile(dir=unit.parent, delete=False) as temp:
         temp.write(result)
     os.replace(temp.name, unit)
 if args.source_only: raise SystemExit()
 subprocess.run([str(cmake), "--build", str(build), "--target", "ps2run", "--parallel", "4"], check=True)
-print("Concluido. Abra o launcher e escolha a proporcao em Graficos.")
+print("Concluido. Ajuste o FOV no menu rapido do jogo.")
 

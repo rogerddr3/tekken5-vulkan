@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_TK5_fsr41",
+    "type": "GLOBAL",
+    "library_path": ".\\tekken_fsr41.dll",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "Tekken 5 FSR 4.1 Vulkan interop"
+  }
+}

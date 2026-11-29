@@ -344,3 +344,747 @@
 +#include <span>
 +
 +std::span<const ps2::UnitInfo> PS2_VARIANT_UNITS() { return gen::kUnits; }
+--- a/runtime/include/ps2/fight_fov.hpp
++++ b/runtime/include/ps2/fight_fov.hpp
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include <atomic>
++#include <bit>
++#include <cstdint>
++
++namespace fight_fov {
++// A step adds 1/12 to the visible span. Step 4 reproduces the former 16:9 camera.
++inline constexpr int max_step = 12, widescreen_default = 4;
++inline std::atomic<int> selected{-1};
++
++inline int percent(int step) { return 100 + (step * 100 + 6) / 12; }
++
++inline std::uint32_t projection(bool wide) {
++    int step = selected.load(std::memory_order_relaxed);
++    if (step < 0) step = wide ? widescreen_default : 0;
++    return std::bit_cast<std::uint32_t>(12.0f / (12 + step));
++}
++}
+--- a/host/keymap.hpp
++++ b/host/keymap.hpp
+@@ -34,6 +34,7 @@
+     int mouse_invert = 0;      // 0 none, 1 left-right, 2 up-down, 3 both
+     double mouse_deadzone = 0; // 0 to 0.9: how far the stick jumps out as soon as the mouse moves
+     int look = -1;             // the picture look (F2) written in keys.ini, -1 when the file has no 'look' line
++    int fight_fov_step = -1;   // absent in profiles from before the camera slider
+     int scale = 0;             // the inner resolution (1 to 4 times the console's) used at the next start, 0 when the file has no 'scale' line
+     int sharp_2d = -1;         // how upscaled 2D art is filtered (0 soft, 1 sharp, 2 sharpest) at the next start, -1 when the file has no line
+     std::string pace;          // the picture pace ('30', '60', 'off', ...; ps2/pace.hpp) used at the next start, "" when the file has no 'pace' line
+@@ -47,6 +48,7 @@
+ // keys.ini text with its 'look' line set to `look` (other lines untouched; the line is added at the end when missing)
+ std::string with_look(const std::string &file_text, int look);
+ // the same for the 'scale' line (the quick menu's resolution, used when the game starts the next time)
++std::string with_fight_fov(const std::string &file_text, int step);
+ std::string with_scale(const std::string &file_text, int scale);
+ // the same for the 'sharp_2d' line (the quick menu's 2D art filter, used when the game starts the next time)
+ std::string with_sharp_2d(const std::string &file_text, int sharp);
+--- a/host/keymap.cpp
++++ b/host/keymap.cpp
+@@ -1,5 +1,6 @@
+ #include "keymap.hpp"
+ 
++#include "ps2/fight_fov.hpp"
+ #include "ps2/pace.hpp"
+ 
+ #include <SDL.h>
+@@ -159,6 +160,10 @@
+ 
+ std::string with_look(const std::string &file_text, int look) { return with_line(file_text, "look", std::string("look = ") + look_word(look)); }
+ 
++std::string with_fight_fov(const std::string &file_text, int step) {
++    return with_line(file_text, "fightfovstep", "fight_fov_step = " + std::to_string(step));
++}
++
+ std::string with_scale(const std::string &file_text, int scale) { return with_line(file_text, "scale", "scale = " + std::to_string(scale)); }
+ 
+ const char *sharp_2d_word(int sharp) {
+@@ -275,6 +280,14 @@
+                 if (v == squash(look_word(i)) || v == std::to_string(i)) found = i;
+             if (found < 0) bad("look is sharp edges, sharp, crisp, crisp edges, soft or soft edges, ignored");
+             else config.look = found;
++            continue;
++        }
++        if (name == "fightfovstep") {
++            const std::string &v = value;
++            int step = 0;
++            while (step <= fight_fov::max_step && v != std::to_string(step)) ++step;
++            if (step <= fight_fov::max_step) config.fight_fov_step = step;
++            else bad("invalid fight_fov_step, ignored");
+             continue;
+         }
+         if (name == "scale") {
+--- a/host/quickmenu.hpp
++++ b/host/quickmenu.hpp
+@@ -13,7 +13,7 @@
+ namespace quickmenu {
+ 
+ enum class Command {
+-    none, resume, save, load, look, scale, sharp_2d, fullscreen, keys, quit,
++    none, resume, fight_fov, save, load, look, scale, sharp_2d, fullscreen, keys, quit,
+     change_keys,   // the main menu's entry that opens the keys page (the menu switches page by itself)
+     key_edit,      // keys page: the highlighted line waits for a key (capturing() is true from now on)
+     key_defaults   // keys page: put back the default keys (asked once, like Quit)
+@@ -22,6 +22,7 @@
+ // What the entries show; the window fills it in before each drawing.
+ struct Values {
+     std::string look;       // "Sharp + smooth edges"
++    int fight_fov_step = 0;
+     int scale_now = 1;      // the inner resolution the game runs at
+     int scale_next = 1;     // the one written in keys.ini for the next start
+     bool scale_locked = false;  // PS2_SCALE is set: keys.ini does not count
+--- a/host/quickmenu.cpp
++++ b/host/quickmenu.cpp
+@@ -1,3 +1,4 @@
++#include "ps2/fight_fov.hpp"
+ #include "quickmenu.hpp"
+ 
+ #include <algorithm>
+@@ -107,11 +108,11 @@
+     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
+ };
+ 
+-constexpr int kEntries = 10;
+-constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,       Command::load, Command::look,        Command::scale,
++constexpr int kEntries = 11;
++constexpr Command kCommands[kEntries] = {Command::resume, Command::fight_fov, Command::save,       Command::load, Command::look,        Command::scale,
+                                          Command::sharp_2d, Command::fullscreen, Command::keys, Command::change_keys, Command::quit};
+ // the program's key for the same thing, shown dim at the right end of the entry
+-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "F11", "", "", ""};
++constexpr const char *kKeys[kEntries] = {"F1", "", "F5", "F8", "F2", "", "", "F11", "", "", ""};
+ constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
+ constexpr int kKeysPageChars = 58;
+ 
+@@ -143,6 +144,7 @@
+ std::string entry_text(int i, const Values &v, bool quit_armed) {
+     switch (kCommands[i]) {
+     case Command::resume: return "Resume";
++    case Command::fight_fov: return "FOV Scaler: < " + std::to_string(fight_fov::percent(v.fight_fov_step)) + "% >";
+     case Command::save: return "Quick save";
+     case Command::load: return "Quick load";
+     case Command::look: return "Picture look:  < " + v.look + " >";
+@@ -241,7 +243,7 @@
+ Command Menu::side() const {
+     if (page_ == Page::keys) return Command::none;
+     const Command c = kCommands[selected_];
+-    return c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::fullscreen ? c : Command::none;
++    return c == Command::fight_fov || c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::fullscreen ? c : Command::none;
+ }
+ 
+ bool Menu::select_at(int x, int y) {
+@@ -368,6 +370,14 @@
+         const bool lit = i == selected_;
+         if (lit) c.fill(pad * s, y, out.width - 2 * pad * s, bar_h * s, kBar);
+         c.text((pad + bar_pad) * s, y + 3 * s, s, lines[i], lit ? kBarText : kText);
++        if (kCommands[i] == Command::fight_fov) {
++            const int left = (pad + bar_pad + 132) * s;
++            const int width = out.width - left - (pad + bar_pad + 4) * s;
++            const int knob = left + values.fight_fov_step * (width - 3 * s) / fight_fov::max_step;
++            c.fill(left, y + 6 * s, width, 2 * s, lit ? kBarDim : kDim);
++            c.fill(left, y + 6 * s, knob - left, 2 * s, lit ? kBarText : kTitle);
++            c.fill(knob, y + 3 * s, 3 * s, 8 * s, lit ? kBarText : kTitle);
++        }
+         const std::string key = kKeys[i];
+         c.text(out.width - (pad + bar_pad) * s - static_cast<int>(key.size()) * 6 * s + s, y + 3 * s, s, key, lit ? kBarDim : kDim);
+         y += bar_h * s;
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -46,6 +46,7 @@
+ #include <vector>
+ 
+ #include "keymap.hpp"
++#include "ps2/fight_fov.hpp"
+ #include "quickmenu.hpp"
+ #include "ps2/crash.hpp"
+ #include "ps2/hitch.hpp"
+@@ -517,6 +518,11 @@
+     if (have) keymap::parse(text, config, problems);
+     for (const std::string &p : problems) std::fprintf(stderr, "[keys] %s, %s\n", g_keys_path.c_str(), p.c_str());
+     g_keys = config;
++    if (g_keys.fight_fov_step < 0) {
++        const bool old_wide = ps2::g_options.widescreen && ps2::os::env("TK5_WIDE_CAMERA") != "0";
++        g_keys.fight_fov_step = old_wide ? fight_fov::widescreen_default : 0;
++    }
++    fight_fov::selected.store(g_keys.fight_fov_step, std::memory_order_relaxed);
+     if (!g_look_forced && config.look >= 0) g_look = config.look;
+     g_keys.look = g_look;
+     ps2::set_video_options(static_cast<std::uint32_t>(g_look));
+@@ -901,6 +907,7 @@
+     if (g_menu.is_open()) {
+         quickmenu::Values v;
+         v.look = keymap::look_name(g_look);
++        v.fight_fov_step = g_keys.fight_fov_step;
+         v.scale_now = g_scale_now;
+         v.scale_next = g_scale_next;
+         v.scale_locked = g_scale_locked;
+@@ -1082,6 +1089,16 @@
+         g_note_wanted = true;
+         ps2::quick_request(ps2::QuickKey::load);
+         return;
++    case Command::fight_fov: {
++        const int next = std::clamp(g_keys.fight_fov_step + step, 0, fight_fov::max_step);
++        if (next != g_keys.fight_fov_step) {
++            g_keys.fight_fov_step = next;
++            fight_fov::selected.store(next, std::memory_order_relaxed);
++            rewrite_keys_file([next](const std::string &t) { return keymap::with_fight_fov(t, next); }, "fight FOV");
++            std::fprintf(stderr, "[menu] fight FOV %d%%\n", fight_fov::percent(next));
++        }
++        break;
++    }
+     case Command::look: cycle_look(step); break;
+     case Command::scale:
+         if (g_scale_locked) {
+--- a/runtime/src/gs/gpu/gs.wgsl
++++ b/runtime/src/gs/gpu/gs.wgsl
+@@ -12,6 +12,7 @@
+ @group(0) @binding(7) var<storage, read_write> decoded: array<u32>;
+ 
+ override SCALE: u32 = 1u;
++override FAST_COPY_FILTER: bool = false;
+ override TILE: u32 = 16u;
+ 
+ override EXPLICIT_FMA: bool = false;
+@@ -723,13 +724,27 @@
+     let v = vin * nf - 0.5;
+     let n = i32(SCALE);
+     var acc = vec4<f32>(0.0);
+-    for (var my = 1 - n; my < n; my = my + 1) {
+-        for (var mx = 1 - n; mx < n; mx = mx + 1) {
+-            let w = f32((n - abs(mx)) * (n - abs(my)));
+-            acc = acc + w * bilinear_sub(s, u + f32(mx), v + f32(my));
+-        }
+-    }
+-    let o = vec4<u32>(clamp(acc / f32(n * n * n * n) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
++    if (FAST_COPY_FILTER && SCALE >= 3u) {
++        // Nine bilinear taps approximate the separable tent for framebuffer effects.
++        // Weights 1:4:1 on each axis retain its mean and variance at every scale.
++        let radius = sqrt(f32(n * n - 1) * 0.5);
++        for (var y = -1; y <= 1; y++) {
++            for (var x = -1; x <= 1; x++) {
++                let weight = select(1.0, 4.0, x == 0) * select(1.0, 4.0, y == 0);
++                acc += weight * bilinear_sub(s, u + f32(x) * radius, v + f32(y) * radius);
++            }
++        }
++        acc /= 36.0;
++    } else {
++        for (var my = 1 - n; my < n; my++) {
++            for (var mx = 1 - n; mx < n; mx++) {
++                let w = f32((n - abs(mx)) * (n - abs(my)));
++                acc += w * bilinear_sub(s, u + f32(mx), v + f32(my));
++            }
++        }
++        acc /= f32(n * n * n * n);
++    }
++    let o = vec4<u32>(clamp(acc + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
+     return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
+ }
+ 
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -101,6 +101,7 @@
+ bool g_have_previous = false;
+ std::uint32_t g_scale = 1, g_copy_words = 1u << 20, g_field_words = 1u << 19;
+ std::uint32_t g_sharp_2d = 1;
++std::uint32_t g_reconstruction_bit = 0;
+ 
+ std::uint32_t field_base(std::uint32_t field) { return g_copy_words + (field & 1u) * g_field_words; }
+ 
+@@ -3998,6 +3999,9 @@
+     const bool has_sharp = shader_text.empty() || shader_text.find("override SHARP") != std::string::npos;
+     const int scale = static_cast<int>(g_scale), tile = g_tile;
+     const std::uint32_t sharp = g_sharp_2d;
++    const bool has_fast_copy = shader_text.empty() || shader_text.find("override FAST_COPY_FILTER") != std::string::npos;
++    const bool fast_copy = os::env("TK5_FAST_COPY") == "1";
++    g_reconstruction_bit = os::env("TK5_RECONSTRUCT") == "1" ? 8u : 0u;
+     // `mip`: the draw program that reads mipmap levels (HAS_MIP in gs.wgsl); without it the program is the plain one
+     auto make_pipeline = [=](int entry, bool mip) {
+         WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+@@ -4005,7 +4009,7 @@
+         cd.compute.module = module;
+         cd.compute.entryPoint = view(kEntryPoints[entry]);
+         // a shader loaded with PS2_GS_SHADER may lack the later constants; each is listed only when the shader declares it
+-        WGPUConstantEntry constants[5];
++        WGPUConstantEntry constants[6];
+         std::size_t count = 0;
+         const auto set = [&](bool declared, const char *key, double value) {
+             if (!declared) return;
+@@ -4017,6 +4021,7 @@
+         set(true, "SCALE", static_cast<double>(scale));
+         set(has_tile, "TILE", static_cast<double>(tile));
+         set(has_fma, "EXPLICIT_FMA", explicit_fma ? 1.0 : 0.0);
++        set(has_fast_copy, "FAST_COPY_FILTER", fast_copy ? 1.0 : 0.0);
+         set(has_sharp, "SHARP", static_cast<double>(sharp));
+         set(has_mip, "HAS_MIP", mip ? 1.0 : 0.0);
+         cd.compute.constantCount = count;
+@@ -5016,7 +5021,7 @@
+     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
+     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
+-    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
++    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options() | g_reconstruction_bit};
+     post::drain();  // the last picture is presented before this one's acquire
+     std::memcpy(post::g_blit, blit, sizeof blit);  // written by the next submit (its job with the submit thread), before the frame's other writes
+     post::g_blit_pending = true;
+@@ -5211,7 +5216,7 @@
+     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
+     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
+-    const std::uint32_t tail[3] = {static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
++    const std::uint32_t tail[3] = {static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options() | g_reconstruction_bit};
+     wgpuQueueWriteBuffer(g_queue, g_blit_params, 20, tail, sizeof tail);
+     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+     wgpuSurfaceGetCurrentTexture(g_surface, &st);
+--- a/runtime/src/gs/gpu/blit.wgsl
++++ b/runtime/src/gs/gpu/blit.wgsl
+@@ -213,12 +213,34 @@
+     return sum / f32(n.x * n.y);
+ }
+ 
++// Four source corners form two possible pairs of triangles. Prefer interpolation
++// along the lower-contrast diagonal, falling back to bilinear on ambiguous edges.
++fn reconstruct(uv: vec2<f32>) -> vec3<f32> {
++    let p = uv * vec2<f32>(f32(blit.width), f32(blit.height)) - 0.5;
++    let ij = vec2<i32>(floor(p));
++    let f = fract(p);
++    let a = scene_texel(ij.x, ij.y);
++    let b = scene_texel(ij.x + 1, ij.y);
++    let c = scene_texel(ij.x, ij.y + 1);
++    let d = scene_texel(ij.x + 1, ij.y + 1);
++    let ad = abs(luma(a) - luma(d));
++    let bc = abs(luma(b) - luma(c));
++    let cross_term = a - b - c + d;
++    let linear = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
++    let weight = select(max(f.x + f.y - 1.0, 0.0), min(f.x, f.y), ad < bc);
++    let confidence = abs(ad - bc) / (ad + bc + 0.03125);
++    return linear + cross_term * ((weight - f.x * f.y) * confidence);
++}
++
+ @fragment
+ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
+     var c: vec3<f32>;
+     if (blit.width > blit.out_width + blit.out_width / 16u || blit.height > blit.out_height + blit.out_height / 16u) {
+         return vec4<f32>(clamp(reduced_scene(in.uv), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+     }
++    if ((blit.options & 15u) == 13u) {
++        return vec4<f32>(reconstruct(in.uv), 1.0);
++    }
+     if ((blit.options & 4u) != 0u) {
+         c = sharp_scene(in.uv);
+     } else {
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -83,6 +83,14 @@
+ WGPUPresentMode g_present_mode = WGPUPresentMode_Fifo;
+ std::uint32_t g_frame_latency = 0;  // pictures the swap chain may keep in flight; 0 = the library's default (2)
+ std::uint32_t g_surface_width = 0, g_surface_height = 0;
++// FSR operates on the composited game image. The quick menu is drawn afterwards.
++struct Fsr1 {
++    WGPURenderPipeline easu = nullptr, rcas = nullptr;
++    WGPUTexture texture = nullptr;
++    WGPUTextureView view = nullptr;
++    WGPUBindGroup group = nullptr;
++    std::uint32_t width = 0, height = 0;
++} g_fsr;
+ WGPURenderPipeline g_blit = nullptr;
+ WGPUBindGroup g_blit_group = nullptr;
+ WGPUBuffer g_blit_params = nullptr;
+@@ -2606,6 +2614,40 @@
+ }
+ 
+ // Browsers copy writes above about 1 MiB through a slower path, so large uploads go in pieces.
++bool prepare_fsr_target(std::uint32_t width, std::uint32_t height) {
++    if (width == g_fsr.width && height == g_fsr.height) return g_fsr.group != nullptr;
++    if (g_fsr.group) wgpuBindGroupRelease(g_fsr.group);
++    if (g_fsr.view) wgpuTextureViewRelease(g_fsr.view);
++    if (g_fsr.texture) wgpuTextureRelease(g_fsr.texture);
++    g_fsr.width = width;
++    g_fsr.height = height;
++    g_fsr.group = nullptr;
++    g_fsr.view = nullptr;
++    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
++    td.dimension = WGPUTextureDimension_2D;
++    td.size = {width, height, 1};
++    td.format = WGPUTextureFormat_RGBA8Unorm;
++    td.mipLevelCount = td.sampleCount = 1;
++    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
++    g_fsr.texture = wgpuDeviceCreateTexture(g_device, &td);
++    if (!g_fsr.texture) return false;
++    g_fsr.view = wgpuTextureCreateView(g_fsr.texture, nullptr);
++    if (!g_fsr.view) return false;
++    WGPUBindGroupEntry input = WGPU_BIND_GROUP_ENTRY_INIT;
++    input.binding = 2;
++    input.textureView = g_fsr.view;
++    WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++    auto layout = wgpuRenderPipelineGetBindGroupLayout(g_fsr.rcas, 0);
++    bd.layout = layout;
++    bd.entryCount = 1;
++    bd.entries = &input;
++    g_fsr.group = wgpuDeviceCreateBindGroup(g_device, &bd);
++    wgpuBindGroupLayoutRelease(layout);
++    if (g_fsr.group)
++        std::fprintf(stderr, "[fsr1] EASU + RCAS: %ux%u -> %ux%u\n", g_last_width * g_scale, g_last_height * g_scale, width, height);
++    return g_fsr.group != nullptr;
++}
++
+ void submit(WGPUTextureView present_view = nullptr) {
+     const auto write_blit = [] {  // present()'s parameters, when this submit does not hand them to the job
+         if (!post::g_blit_pending) return;
+@@ -2739,13 +2781,28 @@
+         WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+         rd.colorAttachmentCount = 1;
+         rd.colorAttachments = &color;
+-        WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
+         const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
+         const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+         const float vw = std::min(w, h * aspect), vh = vw / aspect;
++        const auto width = static_cast<std::uint32_t>(std::round(vw));
++        const auto height = static_cast<std::uint32_t>(std::round(vh));
++        const bool fsr = g_fsr.easu && g_fsr.rcas && width && height &&
++                         width >= g_last_width * g_scale && height >= g_last_height * g_scale &&
++                         prepare_fsr_target(width, height);
++        if (fsr) {
++            color.view = g_fsr.view;
++            auto upscale = wgpuCommandEncoderBeginRenderPass(enc, &rd);
++            wgpuRenderPassEncoderSetPipeline(upscale, g_fsr.easu);
++            wgpuRenderPassEncoderSetBindGroup(upscale, 0, g_blit_group, 0, nullptr);
++            wgpuRenderPassEncoderDraw(upscale, 3, 1, 0, 0);
++            wgpuRenderPassEncoderEnd(upscale);
++            wgpuRenderPassEncoderRelease(upscale);
++            color.view = present_view;
++        }
++        auto rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
+         wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
+-        wgpuRenderPassEncoderSetPipeline(rp, g_blit);
+-        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
++        wgpuRenderPassEncoderSetPipeline(rp, fsr ? g_fsr.rcas : g_blit);
++        wgpuRenderPassEncoderSetBindGroup(rp, 0, fsr ? g_fsr.group : g_blit_group, 0, nullptr);
+         wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+         if (g_overlay.on && g_overlay.group && g_surface_width && g_surface_height) {
+             // the panel's own rectangle, cut to the window (a window made smaller than the panel shows its top left part)
+@@ -4861,6 +4918,15 @@
+     rd.vertex.entryPoint = view("vs");
+     rd.fragment = &fragment;
+     g_blit = wgpuDeviceCreateRenderPipeline(g_device, &rd);
++    if (os::env("TK5_FSR1") == "1") {
++        color.format = WGPUTextureFormat_RGBA8Unorm;
++        fragment.entryPoint = view("fsr_easu");
++        g_fsr.easu = wgpuDeviceCreateRenderPipeline(g_device, &rd);
++        color.format = g_surface_format;
++        fragment.entryPoint = view("fsr_rcas");
++        rd.layout = nullptr;  // RCAS reads just the EASU texture, at binding 2.
++        g_fsr.rcas = wgpuDeviceCreateRenderPipeline(g_device, &rd);
++    }
+     wgpuShaderModuleRelease(module);
+     wgpuPipelineLayoutRelease(pipeline_layout);
+     g_blit_params = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+--- a/runtime/src/gs/gpu/blit.wgsl
++++ b/runtime/src/gs/gpu/blit.wgsl
+@@ -249,3 +249,115 @@
+     if ((blit.options & 1u) != 0u) { c = edge_aa(in.uv, c); }
+     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+ }
++
++// WGSL port of AMD FidelityFX FSR 1.0, ffx_fsr1.h (FP32 EASU and RCAS).
++// Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and / or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++fn easu_luma(rgb: vec3<f32>) -> f32 {
++    return rgb.g + 0.5 * (rgb.r + rgb.b);
++}
++
++fn easu_gradient(top: f32, left: f32, center: f32, right: f32, bottom: f32) -> vec3<f32> {
++    let dir = vec2<f32>(right - left, bottom - top);
++    let slopes = max(abs(vec2<f32>(right, bottom) - center), abs(vec2<f32>(left, top) - center));
++    let strength = min(abs(dir) / max(slopes, vec2<f32>(1e-8)), vec2<f32>(1.0));
++    return vec3<f32>(dir, dot(strength, strength));
++}
++
++fn easu_tap(offset: vec2<f32>, direction: vec2<f32>, axis_scale: vec2<f32>, lobe: f32, clip_distance: f32, rgb: vec3<f32>) -> vec4<f32> {
++    let v = axis_scale * vec2<f32>(dot(offset, direction), dot(offset, vec2<f32>(-direction.y, direction.x)));
++    let d2 = min(dot(v, v), clip_distance);
++    let base = 0.4 * d2 - 1.0;
++    let window = lobe * d2 - 1.0;
++    let weight = (1.5625 * base * base - 0.5625) * window * window;
++    return vec4<f32>(rgb * weight, weight);
++}
++
++@fragment
++fn fsr_easu(in: VertexOut) -> @location(0) vec4<f32> {
++    let position = in.uv * vec2<f32>(f32(blit.width), f32(blit.height)) - 0.5;
++    let ij = vec2<i32>(floor(position));
++    let phase = fract(position);
++    let b = scene_texel(ij.x + 0, ij.y - 1);
++    let c = scene_texel(ij.x + 1, ij.y - 1);
++    let e = scene_texel(ij.x - 1, ij.y + 0);
++    let f = scene_texel(ij.x + 0, ij.y + 0);
++    let g = scene_texel(ij.x + 1, ij.y + 0);
++    let h = scene_texel(ij.x + 2, ij.y + 0);
++    let i = scene_texel(ij.x - 1, ij.y + 1);
++    let j = scene_texel(ij.x + 0, ij.y + 1);
++    let k = scene_texel(ij.x + 1, ij.y + 1);
++    let l = scene_texel(ij.x + 2, ij.y + 1);
++    let n = scene_texel(ij.x + 0, ij.y + 2);
++    let o = scene_texel(ij.x + 1, ij.y + 2);
++    let upper = mix(easu_gradient(easu_luma(b), easu_luma(e), easu_luma(f), easu_luma(g), easu_luma(j)),
++                    easu_gradient(easu_luma(c), easu_luma(f), easu_luma(g), easu_luma(h), easu_luma(k)), phase.x);
++    let lower = mix(easu_gradient(easu_luma(f), easu_luma(i), easu_luma(j), easu_luma(k), easu_luma(n)),
++                    easu_gradient(easu_luma(g), easu_luma(j), easu_luma(k), easu_luma(l), easu_luma(o)), phase.x);
++    let gradient = mix(upper, lower, phase.y);
++    let norm2 = dot(gradient.xy, gradient.xy);
++    var dir = vec2<f32>(1.0, 0.0);
++    if (norm2 >= 1.0 / 32768.0) { dir = gradient.xy * inverseSqrt(norm2); }
++    let strength = 0.25 * gradient.z * gradient.z;
++    let stretch = 1.0 / max(abs(dir.x), abs(dir.y));
++    let axis_scale = vec2<f32>(mix(1.0, stretch, strength), 1.0 - 0.5 * strength);
++    let lobe = mix(0.5, 0.21, strength);
++    let clip_distance = 1.0 / lobe;
++    var total = vec4<f32>(0.0);
++    total += easu_tap(vec2<f32>(0.0, -1.0) - phase, dir, axis_scale, lobe, clip_distance, b);
++    total += easu_tap(vec2<f32>(1.0, -1.0) - phase, dir, axis_scale, lobe, clip_distance, c);
++    total += easu_tap(vec2<f32>(-1.0, 0.0) - phase, dir, axis_scale, lobe, clip_distance, e);
++    total += easu_tap(vec2<f32>(0.0, 0.0) - phase, dir, axis_scale, lobe, clip_distance, f);
++    total += easu_tap(vec2<f32>(1.0, 0.0) - phase, dir, axis_scale, lobe, clip_distance, g);
++    total += easu_tap(vec2<f32>(2.0, 0.0) - phase, dir, axis_scale, lobe, clip_distance, h);
++    total += easu_tap(vec2<f32>(-1.0, 1.0) - phase, dir, axis_scale, lobe, clip_distance, i);
++    total += easu_tap(vec2<f32>(0.0, 1.0) - phase, dir, axis_scale, lobe, clip_distance, j);
++    total += easu_tap(vec2<f32>(1.0, 1.0) - phase, dir, axis_scale, lobe, clip_distance, k);
++    total += easu_tap(vec2<f32>(2.0, 1.0) - phase, dir, axis_scale, lobe, clip_distance, l);
++    total += easu_tap(vec2<f32>(0.0, 2.0) - phase, dir, axis_scale, lobe, clip_distance, n);
++    total += easu_tap(vec2<f32>(1.0, 2.0) - phase, dir, axis_scale, lobe, clip_distance, o);
++    let low = min(min(f, g), min(j, k));
++    let high = max(max(f, g), max(j, k));
++    return vec4<f32>(clamp(total.rgb / total.a, low, high), 1.0);
++}
++
++@group(0) @binding(2) var easu_image: texture_2d<f32>;
++
++fn rcas_load(p: vec2<i32>, limit: vec2<i32>) -> vec3<f32> {
++    return textureLoad(easu_image, clamp(p, vec2<i32>(0), limit), 0).rgb;
++}
++
++@fragment
++fn fsr_rcas(in: VertexOut) -> @location(0) vec4<f32> {
++    let dims = vec2<i32>(textureDimensions(easu_image));
++    let limit = dims - 1;
++    let p = vec2<i32>(in.uv * vec2<f32>(dims));
++    let top = rcas_load(p + vec2<i32>(0, -1), limit);
++    let left = rcas_load(p + vec2<i32>(-1, 0), limit);
++    let center = rcas_load(p, limit);
++    let right = rcas_load(p + vec2<i32>(1, 0), limit);
++    let bottom = rcas_load(p + vec2<i32>(0, 1), limit);
++    let low = min(min(top, bottom), min(left, right));
++    let high = max(max(top, bottom), max(left, right));
++    let hit_min = min(low, center) / max(4.0 * high, vec3<f32>(1e-8));
++    let hit_max = (1.0 - max(high, center)) / min(4.0 * low - 4.0, vec3<f32>(-1e-8));
++    let lobes = max(-hit_min, hit_max);
++    // One stop below maximum sharpening, FsrRcasCon(1.0).
++    let lobe = 0.5 * clamp(max(lobes.r, max(lobes.g, lobes.b)), -0.1875, 0.0);
++    return vec4<f32>((center + lobe * (top + bottom + left + right)) / (1.0 + 4.0 * lobe), 1.0);
++}
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -131,14 +131,14 @@
+ std::string g_speed_title = "ps2-native-recomp";
+ std::string g_game_title;  // optional PS2_WINDOW_TITLE, supplied by the launcher
+ std::string g_notice_text;
+-const char *const kStartNotice = "F1 = menu";  // the title for the first 30 s
++const char *const kStartNotice = "Xbox / Guide = menu";  // the title for the first 30 s
+ Uint32 g_notice_until = 0;
+ // A short tone mixed into the game's sound says that a key worked, which the title cannot do in full screen. 0 none, else the kind of
+ // the message (1 saved, 2 loaded, 3 report written, 4 trouble). PS2_NO_BEEP=1 turns it off.
+ std::atomic<int> g_beep_request{0};
+ bool g_beep_on = true;
+ 
+-// The quick menu (F1, the extra menu key of keys.ini (none by default), hold Select then press Start or the Guide button on a controller;
++// The quick menu (the Guide button on a controller;
+ // host/quickmenu.cpp). While it is open the
+ // emulation thread waits at the end of its frame (on_vblank), so the game stands still and makes no sound, and the window thread keeps
+ // drawing the last picture with the panel over it. The game's controller ports get nothing while it is open, and after it a port gets
+@@ -779,26 +779,7 @@
+     if (port == 0) read_keyboard(pressed, lx, ly, rx, ry);
+     if (pad) {
+         for (const PadBinding &b : kPadButtons)
+-            if (b.button != SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, b.button)) pressed |= b.mask;
+-        // Select, then Start opens the quick menu, and the game must get neither. So the game gets this Select late: once it has been
+-        // held for 300 ms without Start, or as a short press when it is let go without Start. (Start first and then Select would
+-        // already have reached the game: the way is Select first.) A Select of the keyboard (Tab) is not held back.
+-        static Uint32 select_since[2] = {}, select_tap_until[2] = {};
+-        static bool select_combo[2] = {};
+-        const bool sel = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK), st = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START);
+-        const Uint32 now = SDL_GetTicks();
+-        bool select_to_game = false;
+-        if (sel) {
+-            if (!select_since[port]) select_since[port] = now ? now : 1;
+-            if (st) select_combo[port] = true;
+-            select_to_game = !select_combo[port] && now - select_since[port] >= 300;
+-        } else {
+-            if (select_since[port] && !select_combo[port]) select_tap_until[port] = now + 80;
+-            select_since[port] = 0;
+-            select_combo[port] = false;
+-        }
+-        if (select_to_game || static_cast<Sint32>(select_tap_until[port] - now) > 0) pressed |= kSelect;
+-        if (sel && st) pressed &= ~kStart;
++            if (SDL_GameControllerGetButton(pad, b.button)) pressed |= b.mask;
+         const auto trigger = [&](SDL_GameControllerAxis a, std::uint16_t bit, std::uint8_t &pressure) {
+             const int v = SDL_GameControllerGetAxis(pad, a);
+             if (v <= 2000 || (pressed & bit)) return;
+@@ -1152,7 +1133,7 @@
+     return std::find(keys.begin(), keys.end(), static_cast<int>(k)) != keys.end();
+ }
+ 
+-bool is_menu_key(SDL_Scancode k) {
++bool is_menu_close_key(SDL_Scancode k) {
+     const std::vector<int> &keys = g_keys.inputs[keymap::Menu];
+     return k == SDL_SCANCODE_F1 || std::find(keys.begin(), keys.end(), static_cast<int>(k)) != keys.end();
+ }
+@@ -1170,19 +1151,9 @@
+ bool menu_event(const SDL_Event &e) {
+     using quickmenu::Command;
+     if (!g_menu.is_open()) {
+-        if (e.type == SDL_KEYDOWN && !e.key.repeat && is_menu_key(e.key.keysym.scancode)) {
+-            open_menu((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode)).c_str());
++        if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE) {
++            open_menu("the controller's Guide button");
+             return true;
+-        }
+-        if (e.type == SDL_CONTROLLERBUTTONDOWN) {
+-            SDL_GameController *pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
+-            const int b = e.cbutton.button;
+-            const bool both = pad && ((b == SDL_CONTROLLER_BUTTON_START && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) ||
+-                                      (b == SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START)));
+-            if (b == SDL_CONTROLLER_BUTTON_GUIDE || both) {
+-                open_menu(b == SDL_CONTROLLER_BUTTON_GUIDE ? "the controller's Guide button" : "Select + Start on the controller");
+-                return true;
+-            }
+         }
+         return false;
+     }
+@@ -1200,7 +1171,7 @@
+     switch (e.type) {
+     case SDL_KEYDOWN: {
+         const SDL_Scancode k = e.key.keysym.scancode;
+-        if (!e.key.repeat && is_menu_key(k)) {
++        if (!e.key.repeat && is_menu_close_key(k)) {
+             close_menu("its key");
+             return true;
+         }
+@@ -1336,7 +1307,7 @@
+         }
+         if (menu_event(e)) continue;
+         if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) toggle_fullscreen();
+-        // F1 the quick menu (menu_event), F5 quick save, F8 quick load, F9 "something is wrong here" (the game's own buttons: keys.ini,
++        // F5 quick save, F8 quick load, F9 "something is wrong here" (the game's own buttons: keys.ini,
+         // host/keymap.cpp); a help key of the player's own shows the key card at once
+         if (e.type == SDL_KEYDOWN && !e.key.repeat) {
+             if (is_help_key(e.key.keysym.scancode))
+@@ -1943,8 +1914,7 @@
+         if (SDL_IsGameController(i)) open_pad(i);
+     SDL_ShowCursor(SDL_DISABLE);  // no pointer over the game (the title bar and the window's edge still show it)
+     g_notice_text = kStartNotice;
+-    std::fprintf(stderr, "[menu] the quick menu: F1%s on the keyboard, hold Select then press Start (or Guide) on a controller\n",
+-                 g_keys.inputs[keymap::Menu].empty() ? "" : (" or " + keymap::input_name(g_keys.inputs[keymap::Menu][0])).c_str());
++    std::fprintf(stderr, "[menu] Xbox / Guide opens the quick menu\n");
+     g_notice_until = SDL_GetTicks() + 30000;
+     refresh_title();
+     apply_mouse_mode();
+--- a/host/keymap.cpp
++++ b/host/keymap.cpp
+@@ -48,8 +48,8 @@
+     {"select", ""},
+     {"roll", "roll: while it is held, the walk keys push the right stick as well, which is God of War's evade roll"},
+     {"rage", "one key that presses L3 and R3 together (God of War's rage)"},
+-    {"help", "a key that shows the key card at once (none by default: F1 opens the quick menu, whose Keys entry shows the card)"},
+-    {"menu", "another key for the quick menu (none by default: F1 opens it; on a controller: hold Select, then press Start, or press the Guide button)"},
++    {"help", "a key that shows the key card at once (none by default: the quick menu has a Show keys entry)"},
++    {"menu", "optional key to close the quick menu; Xbox / Guide opens it"},
+ };
+ 
+ constexpr int kScancodes = SDL_NUM_SCANCODES;
+@@ -197,7 +197,7 @@
+     set(Select, {SDL_SCANCODE_TAB, SDL_SCANCODE_BACKSPACE});
+     set(Roll, {SDL_SCANCODE_LCTRL, kMouseX1});
+     set(Rage, {SDL_SCANCODE_V});
+-    set(Help, {});  // H used to be the key card; it was easy to hit by mistake, F1 opens the quick menu now
++    set(Help, {});
+     set(Menu, {});
+     return c;
+ }
+@@ -375,8 +375,8 @@
+         "# Keys are written the English way: Space, Enter, Esc, Tab, Left Shift, Left Ctrl, Backspace, Up, Down, A, B, 1, 2, ...\n"
+         "# and mean the place on the keyboard, whatever is printed there: on a German keyboard 'Z' is the key labelled Y.\n"
+         "# Mouse: Left Mouse, Right Mouse, Middle Mouse, Mouse X1 and Mouse X2 (the two side buttons), Wheel Up, Wheel Down.\n"
+-        "# F1, F2, F5, F8, F9 and F11 belong to the program (quick menu, picture look, quick save, quick load, problem report,\n"
+-        "# full screen). On some laptops they need the Fn key: Fn + F1 opens the quick menu.\n"
++        "# F1, F2, F5, F8, F9 and F11 belong to the program (close quick menu, picture look, quick save, quick load, problem report,\n"
++        "# full screen). Press Xbox / Guide to open the quick menu.\n"
+         "# A line that cannot be read is ignored and written to the log (logs folder); the rest still works.\n"
+         "\n";
+     for (int a = 0; a < ActionCount; ++a) {
+@@ -401,11 +401,11 @@
+         "#   soft_edges    soft, and the jagged stairs along edges are smoothed\n"
+         "look = " + std::string(look_word(kDefaultLook)) + "\n"
+         "\n# The inner resolution: 1, 2, 3 or 4 times the console's (sharper, and more work for the graphics chip). Used when the game\n"
+-        "# starts; the quick menu (F1) writes it here. The environment variable PS2_SCALE, when it is set, wins over this line.\n"
++        "# starts; the quick menu (Xbox / Guide) writes it here. The environment variable PS2_SCALE, when it is set, wins over this line.\n"
+         "# scale = 1\n"
+         "\n# Text, icons and menus drawn at the console's own size, when the inner resolution is above 1: soft (plain bilinear, as\n"
+         "# before), sharp (the default: each texel keeps its colour, its edges stay smooth) or sharpest. Used when the game starts;\n"
+-        "# the quick menu (F1) writes it here. PS2_SHARP_2D (0, 1, 2), when it is set, wins over this line.\n"
++        "# the quick menu (Xbox / Guide) writes it here. PS2_SHARP_2D (0, 1, 2), when it is set, wins over this line.\n"
+         "# sharp_2d = sharp\n"
+         "\n# The picture pace, for a game that runs too fast because it moves on once per picture: 30 holds it to one new picture every\n"
+         "# second TV refresh, as a real PS2 shows it (20: every third). 60 or off turns it off, also for a game the program paces by\n"
+@@ -434,12 +434,9 @@
+     line("Select", list(c, Select));
+     line("D-pad (menus)", list(c, DpadUp) + ", " + list(c, DpadDown) + ", " + list(c, DpadLeft) + ", " + list(c, DpadRight));
+     line("L3, R3 (sticks pressed in)", list(c, L3) + ", " + list(c, R3));
+-    t += "\nF1: the quick menu (save, load, picture look, resolution, full screen, show or change keys, quit)";
+-    if (!c.inputs[Menu].empty()) t += "; also " + list(c, Menu);
+-    t += "\nOn a controller: hold Select, then press Start (or press the Guide button)\n";
++    t += "\nXbox / Guide: open the quick menu\n";
+     t += "F5 quick save   F8 quick load   F9 something is wrong   F11 full screen\n";
+     t += "F2 picture look, now: " + std::string(look_name(c.look < 0 ? kDefaultLook : c.look)) + " (sharp + smooth edges, sharp, crisp, crisp + smooth edges, soft, soft + smooth edges)\n";
+-    t += "On some laptops the F keys need the Fn key held down: Fn + F1 opens the quick menu. The buttons below work without Fn.\n";
+     if (!c.inputs[Help].empty()) t += "This card at once: " + list(c, Help) + "\n";
+     return t;
+ }
+--- a/host/keymap.hpp
++++ b/host/keymap.hpp
+@@ -19,7 +19,7 @@
+     Roll,  // while held, the direction keys of the left stick push the right stick as well (God of War's evade roll)
+     Rage,  // L3 and R3 pressed together, which one key can do and two keys can hardly
+     Help,  // a key for the key card (none by default; the quick menu's Keys entry shows it)
+-    Menu,  // another key for the quick menu (none by default; F1 always opens it), host/quickmenu.cpp
++    Menu,  // optional key to close the quick menu, host/quickmenu.cpp
+     ActionCount
+ };
+ 
+--- a/host/quickmenu.hpp
++++ b/host/quickmenu.hpp
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-// The quick menu (F1, or Select then Start / Guide on a controller): a panel drawn over the game picture in the window, while the game
++// The quick menu (Xbox / Guide on a controller): a panel drawn over the game picture in the window, while the game
+ // waits. This file only knows the entries, the highlight and how the panel looks; host/window.cpp opens it, holds the game, feeds it the
+ // keys and does what an entry asks for. The panel is a picture made here on the CPU (a built-in 5 x 8 pixel font, our own), which the
+ // window lays over the game's picture: the WebGPU present pass (runtime/src/gs/gpu/overlay.hpp) or the SDL renderer. The game itself,

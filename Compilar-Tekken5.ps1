@@ -1,4 +1,4 @@
-param([string]$Iso = (Join-Path $PSScriptRoot '..\SLUS-21059 (1.00).iso'), [ValidateRange(1,32)][int]$Jobs = 7, [switch]$Otimizar)
+﻿param([string]$Iso = (Join-Path $PSScriptRoot '..\SLUS-21059 (1.00).iso'), [ValidateRange(1,32)][int]$Jobs = 7, [switch]$Otimizar)
 $portable = Join-Path $PSScriptRoot 'ferramentas'
 if (Test-Path -LiteralPath $portable) {
     $env:Path = "$(Join-Path $portable 'python');$(Join-Path $portable 'cmake/bin');$env:Path"
@@ -72,7 +72,7 @@ try {
     }
     Configure $build ($config + @("-DPS2_GENERATED=$gen","-DCMAKE_CXX_FLAGS=$gameFlags"))
     Run cmake @('--build',$build,'--target','ps2run','--parallel',"$Jobs")
-    [IO.File]::WriteAllLines((Join-Path (Resolve-Path $build) 'preparo-v4.ok'), [string[]]$recordings)
+    [IO.File]::WriteAllLines((Join-Path (Resolve-Path $build) 'preparo-v14.ok'), [string[]]$recordings)
 } finally {
     Pop-Location
     $env:Path = $originalPath

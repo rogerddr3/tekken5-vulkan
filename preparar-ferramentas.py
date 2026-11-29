@@ -135,20 +135,40 @@ def prepare_vulkan():
 BUNDLED_MODES_PATCH = None
 
 
-def prepare_modes():
-    patch = BUNDLED_MODES_PATCH
-    if patch is None:
-        patch = (ENGINE.parent / "patches/tekken5-modes.patch").read_text(encoding="utf-8")
-    for section in patch.split("--- a/")[1:]:
+BUNDLED_TEMPORAL_PATCH = None
+BUNDLED_TEMPORAL_FILES = None
+BUNDLED_FSR41_FILES = None
+
+
+def parse_patch(text):
+    result = {}
+    for section in text.split("--- a/")[1:]:
         name, _, hunks = section.split("\n", 2)
-        path = ENGINE / name
-        data = path.read_bytes() if path.exists() else b""
-        newline = b"\r\n" if b"\r\n" in data else b"\n"
-        updated = data.replace(b"\r\n", b"\n")
+        changes = []
         for hunk in hunks.split("@@ -")[1:]:
             lines = hunk.split("\n", 1)[1].splitlines(keepends=True)
             before = "".join(line[1:] for line in lines if line[0] in " -").encode()
             after = "".join(line[1:] for line in lines if line[0] in " +").encode()
+            changes.append((before, after))
+        result.setdefault(name, []).extend(changes)
+    return result
+
+
+def prepare_modes():
+    directory = ENGINE.parent / "patches"
+    base = parse_patch(BUNDLED_MODES_PATCH or (directory / "tekken5-modes.patch").read_text(encoding="utf-8"))
+    temporal = parse_patch(BUNDLED_TEMPORAL_PATCH or (directory / "tekken5-fsr31.patch").read_text(encoding="utf-8"))
+    for name in dict.fromkeys([*base, *temporal]):
+        path = ENGINE / name
+        data = path.read_bytes() if path.exists() else b""
+        newline = b"\r\n" if b"\r\n" in data else b"\n"
+        updated = data.replace(b"\r\n", b"\n")
+        # Both patches may touch the same context. Normalize the outer layer in memory
+        # so fresh installations, previous builds and retries all accept the same patches.
+        for before, after in reversed(temporal.get(name, [])):
+            if after and updated.count(after) == 1:
+                updated = updated.replace(after, before, 1)
+        for before, after in base.get(name, []) + temporal.get(name, []):
             if after and after in updated:
                 continue
             if before and updated.count(before) == 1:
@@ -156,12 +176,26 @@ def prepare_modes():
             elif not before and not updated:
                 updated = after
             else:
-                raise ValueError(f"Revisão incompatível para Arcade History e Devil Within: {name}")
+                raise ValueError(f"Revisão incompatível com os patches do Tekken 5: {name}")
         updated = updated.replace(b"\n", newline)
         if updated != data:
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
                 temp.write(updated)
             Path(temp.name).replace(path)
+
+    for name, files in (("fsr31", BUNDLED_TEMPORAL_FILES), ("fsr41", BUNDLED_FSR41_FILES)):
+        if not files:
+            continue
+        import base64
+        folder = directory / name
+        folder.mkdir(parents=True, exist_ok=True)
+        for filename, encoded in files.items():
+            content = base64.b64decode(encoded, validate=True)
+            target = folder / filename
+            if not target.is_file() or target.read_bytes() != content:
+                with tempfile.NamedTemporaryFile(dir=folder, delete=False) as temp:
+                    temp.write(content)
+                Path(temp.name).replace(target)
 
 
 if __name__ == "__main__":
